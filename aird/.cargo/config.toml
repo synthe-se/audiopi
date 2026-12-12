@@ -1,0 +1,4 @@
+# The Pi 1: ARM1176JZF-S (ARMv6, VFPv2), static musl, linked by rust-lld: no C toolchain.
+[target.arm-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = ["-C", "target-cpu=arm1176jzf-s"]

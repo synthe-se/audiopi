@@ -1,0 +1,44 @@
+[package]
+name = "aird"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "AirPlay 2 audio receiver for audiopi (Raspberry Pi 1 + HiFiBerry Amp2)"
+license = "MIT"
+publish = false
+
+[dependencies]
+chacha20poly1305 = "0.11"
+ed25519-dalek = "3"
+getrandom = "0.4"
+hkdf = "0.13"
+libc = "0.2"
+num-bigint = "0.5"
+sha2 = "0.11"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "alac"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+allow_attributes_without_reason = "deny"
+# Protocol structs are named after their module (`rtsp::Request`, `bplist::Value`) on purpose.
+module_name_repetitions = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

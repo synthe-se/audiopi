@@ -1,0 +1,2 @@
+# Product and protocol names written as their owners write them.
+doc-valid-idents = ["AirPlay", "HomeKit", "HiFiBerry", "FairPlay", "ChaCha20", "..", "Amp2"]
