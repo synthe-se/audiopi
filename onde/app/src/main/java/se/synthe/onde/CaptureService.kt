@@ -299,12 +299,37 @@ class CaptureService : Service() {
 }
 
 /**
- * The phone's media volume, set to zero while streaming and put back after. The level to
- * restore is kept on disk, so that a crash or a kill still gives it back at the next start.
+ * The device's own sound while streaming: silenced, and given back after. What to give back
+ * is kept on disk, so that a crash, a kill or an update still gives it back at the next start.
+ *
+ * Phones: the media volume goes to zero. Android TV sends the remote's volume keys to the TV
+ * over HDMI-CEC, where no app sees them; with CEC volume control off (Onde turns it off while
+ * streaming when allowed to write secure settings, or the user did) they move the device's
+ * own media volume instead. So the stream is muted at mid volume, each move of the index
+ * becomes a move of the speaker's volume, and the index goes back to the middle.
  */
 object LocalOutput {
     private const val PREFS = "local-output"
     private const val SAVED = "music-volume"
+    private const val SAVED_CEC = "cec-volume-control"
+    private const val CEC = "hdmi_control_volume_control_enabled"
+    private const val NO_VALUE = "-"
+
+    // AudioManager's broadcasts and extras (hidden constants, stable strings)
+    private const val VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
+    private const val MUTE_CHANGED = "android.media.STREAM_MUTE_CHANGED_ACTION"
+    private const val EXTRA_STREAM = "android.media.EXTRA_VOLUME_STREAM_TYPE"
+    private const val EXTRA_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
+    private const val EXTRA_MUTED = "android.media.EXTRA_STREAM_VOLUME_MUTED"
+
+    /** The most a burst of key presses moves the index before it is put back. */
+    private const val MAX_KEY_STEPS = 3
+
+
+    /** A box step is two of the speaker's: the remote crosses the range in 15 presses. */
+    private const val SPEAKER_STEPS_PER_KEY = 2
+
+    private var keys: android.content.BroadcastReceiver? = null
 
     fun mute(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -312,14 +337,88 @@ object LocalOutput {
         if (!prefs.contains(SAVED)) {
             prefs.edit().putInt(SAVED, audio.getStreamVolume(AudioManager.STREAM_MUSIC)).commit()
         }
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+        if (keys == null && remoteKeys(context, prefs)) {
+            follow(context.applicationContext, audio)
+        } else if (keys == null) {
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+        }
     }
 
     fun restore(context: Context) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!prefs.contains(SAVED)) return
+        keys?.let {
+            try {
+                context.applicationContext.unregisterReceiver(it)
+            } catch (_: IllegalArgumentException) {
+                // Registered by a process that is gone.
+            }
+            keys = null
+        }
         val audio = context.getSystemService(AudioManager::class.java)
-        audio.setStreamVolume(AudioManager.STREAM_MUSIC, prefs.getInt(SAVED, 0), 0)
-        prefs.edit().remove(SAVED).commit()
+        if (prefs.contains(SAVED)) {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, prefs.getInt(SAVED, 0), 0)
+        }
+        prefs.getString(SAVED_CEC, null)?.let { cec ->
+            try {
+                android.provider.Settings.Global.putString(context.contentResolver, CEC, cec.takeIf { it != NO_VALUE })
+            } catch (_: SecurityException) {
+                // The permission was revoked meanwhile: nothing to give back with.
+            }
+        }
+        prefs.edit().remove(SAVED).remove(SAVED_CEC).commit()
+    }
+
+    /** Whether the remote's keys can reach the device's volume: a TV, CEC volume control off. */
+    private fun remoteKeys(context: Context, prefs: android.content.SharedPreferences): Boolean {
+        val ui = context.getSystemService(android.app.UiModeManager::class.java)
+        if (ui.currentModeType != android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) return false
+        val r = context.contentResolver
+        val cec = android.provider.Settings.Global.getString(r, CEC)
+        if (cec == "0") return true
+        val allowed = context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (!allowed) return false
+        prefs.edit().putString(SAVED_CEC, cec ?: NO_VALUE).commit()
+        return runCatching { android.provider.Settings.Global.putString(r, CEC, "0") }.getOrDefault(false)
+    }
+
+    private fun follow(context: Context, audio: AudioManager) {
+        val stream = AudioManager.STREAM_MUSIC
+        val middle = (audio.getStreamMaxVolume(stream) + audio.getStreamMinVolume(stream)) / 2
+        audio.setStreamVolume(stream, middle, 0)
+        audio.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(c: Context, intent: Intent) {
+                if (intent.getIntExtra(EXTRA_STREAM, -1) != stream) return
+                when (intent.action) {
+                    VOLUME_CHANGED -> {
+                        // A key moves the index a step or two from the middle; our own resets
+                        // land on it, and muting announces 0.
+                        val value = intent.getIntExtra(EXTRA_VALUE, middle)
+                        if (value == middle || kotlin.math.abs(value - middle) > MAX_KEY_STEPS) return
+                        Log.d("onde", "remote volume key: ${value - middle}")
+                        Streaming.setVolume(Streaming.volume.value + (value - middle) * SPEAKER_STEPS_PER_KEY)
+                        audio.setStreamVolume(stream, middle, 0)
+                        audio.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    }
+                    // Our own reset unmutes, and so does a raise: the device stays silent. (The
+                    // mute key cannot be told apart from those: it does nothing to the speaker.)
+                    MUTE_CHANGED -> if (!intent.getBooleanExtra(EXTRA_MUTED, true)) {
+                        audio.adjustStreamVolume(stream, AudioManager.ADJUST_MUTE, 0)
+                    }
+                }
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(VOLUME_CHANGED)
+            addAction(MUTE_CHANGED)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            context.registerReceiver(receiver, filter)
+        }
+        keys = receiver
     }
 }

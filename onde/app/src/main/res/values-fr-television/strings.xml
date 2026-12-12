@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sur Android TV, c'est le son de la TV qui part. -->
+<resources>
+    <string name="tagline">Le son de ta TV, sur tes enceintes.</string>
+    <string name="idle_body">La TV se tait et l’enceinte prend le relais, avec un léger décalage.</string>
+    <string name="denied_audio">Onde a besoin de l’autorisation audio pour entendre ce que joue ta TV.</string>
+</resources>

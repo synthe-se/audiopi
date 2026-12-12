@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- On Android TV, it is the TV's sound that moves. -->
+<resources>
+    <string name="tagline">Your TV’s sound, on your speakers.</string>
+    <string name="idle_body">Your TV goes quiet and the speaker takes over, a moment behind.</string>
+    <string name="denied_audio">Onde needs the audio permission to hear what your TV plays.</string>
+</resources>

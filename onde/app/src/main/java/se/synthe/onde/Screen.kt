@@ -4,7 +4,21 @@ package se.synthe.onde
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -81,42 +95,89 @@ fun OndeScreen(receivers: List<Receiver>, onPlay: (Receiver) -> Unit, onStop: ()
     val status by Streaming.status.collectAsState()
     var settings by rememberSaveable { mutableStateOf(false) }
     val active = (status as? Status.Playing)?.receiver ?: (status as? Status.Connecting)?.receiver
+    val onRetry = { (status as? Status.Failed)?.let { onPlay(it.receiver) } ?: Unit }
+    val tv = isTelevision()
+    // On a TV, the remote starts on the first speaker, or on Stop while playing.
+    val first = remember { FocusRequester() }
+    LaunchedEffect(tv, receivers.isNotEmpty(), status::class) {
+        // Nothing to focus yet (no speaker found) is fine: the next change tries again.
+        if (tv) {
+            try {
+                first.requestFocus()
+            } catch (_: IllegalStateException) {
+            }
+        }
+    }
+    val speakers: LazyListScope.() -> Unit = {
+        item { SectionTitle(if (active == null) R.string.idle_title else R.string.switch_to) }
+        if (receivers.isEmpty()) {
+            item { Looking() }
+        }
+        itemsIndexed(receivers, key = { _, r -> r.name }) { i, r ->
+            ReceiverRow(
+                receiver = r,
+                active = r == active,
+                shape = segment(i, receivers.size),
+                enabled = status !is Status.Connecting,
+                modifier = if (i == 0 && status !is Status.Playing) Modifier.focusRequester(first) else Modifier,
+            ) { onPlay(r) }
+        }
+    }
     Scaffold(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = padding.calculateTopPadding() + 16.dp,
-                bottom = padding.calculateBottomPadding() + 24.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            item { TopBar(onSettings = { settings = true }) }
-            item {
-                Spacer(Modifier.height(24.dp))
-                Stage(status, onStop, onRetry = { (status as? Status.Failed)?.let { onPlay(it.receiver) } })
-                Spacer(Modifier.height(28.dp))
-            }
-            item {
-                SectionTitle(if (active == null) R.string.idle_title else R.string.switch_to)
-            }
-            if (receivers.isEmpty()) {
-                item { Looking() }
-            }
-            itemsIndexed(receivers, key = { _, r -> r.name }) { i, r ->
-                ReceiverRow(
-                    receiver = r,
-                    active = r == active,
-                    shape = segment(i, receivers.size),
-                    enabled = status !is Status.Connecting,
-                ) { onPlay(r) }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
+            if (maxWidth >= 720.dp) {
+                // TVs and tablets: what is happening on the left, the speakers on the right.
+                Row(
+                    Modifier.fillMaxSize().padding(horizontal = 48.dp, vertical = 27.dp),
+                    horizontalArrangement = Arrangement.spacedBy(40.dp),
+                ) {
+                    Column(Modifier.weight(0.46f).verticalScroll(rememberScrollState())) {
+                        TopBar(onSettings = { settings = true })
+                        Spacer(Modifier.height(20.dp))
+                        Stage(status, onStop, onRetry, compact = true, stopFocus = first)
+                    }
+                    LazyColumn(
+                        Modifier.weight(0.54f).fillMaxHeight(),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        content = speakers,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    item { TopBar(onSettings = { settings = true }) }
+                    item {
+                        Spacer(Modifier.height(24.dp))
+                        Stage(status, onStop, onRetry, compact = false, stopFocus = first)
+                        Spacer(Modifier.height(28.dp))
+                    }
+                    speakers()
+                }
             }
         }
     }
     if (settings) {
         ModalBottomSheet(onDismissRequest = { settings = false }) { Settings() }
     }
+}
+
+@Composable
+private fun isTelevision(): Boolean =
+    LocalConfiguration.current.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
+
+/** What the remote is on: a ring and a slight lift, as TV launchers do. */
+@Composable
+private fun Modifier.focusRing(shape: Shape): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.03f else 1f, MaterialTheme.motionScheme.fastSpatialSpec(), label = "focus")
+    val ring = if (focused) MaterialTheme.colorScheme.primary else Color.Transparent
+    return onFocusChanged { focused = it.hasFocus }
+        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .border(3.dp, ring, shape)
 }
 
 @Composable
@@ -132,7 +193,7 @@ private fun TopBar(onSettings: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        FilledTonalIconButton(onClick = onSettings, shapes = IconButtonDefaults.shapes()) {
+        FilledTonalIconButton(onClick = onSettings, shapes = IconButtonDefaults.shapes(), modifier = Modifier.focusRing(CircleShape)) {
             Icon(painterResource(R.drawable.ic_settings), stringResource(R.string.settings))
         }
     }
@@ -166,11 +227,15 @@ private fun Mascot(modifier: Modifier, playing: Boolean = false) {
 
 /** What is happening: the first-use note, the speaker playing, or what went wrong. */
 @Composable
-private fun Stage(status: Status, onStop: () -> Unit, onRetry: () -> Unit) {
+private fun Stage(status: Status, onStop: () -> Unit, onRetry: () -> Unit, compact: Boolean, stopFocus: FocusRequester) {
     val context = LocalContext.current
     val onboarded by Streaming.onboarded.collectAsState()
     AnimatedContent(status, label = "stage", contentKey = { it::class }) { s ->
         when (s) {
+            // Wide screens keep a column for this: the mascot waits there.
+            Status.Idle if onboarded && compact -> Box(Modifier.fillMaxWidth().padding(top = 48.dp), Alignment.Center) {
+                Mascot(Modifier.size(200.dp))
+            }
             Status.Idle -> AnimatedVisibility(!onboarded) {
                 Card {
                     Text(stringResource(R.string.idle_body), style = MaterialTheme.typography.bodyLarge)
@@ -191,7 +256,7 @@ private fun Stage(status: Status, onStop: () -> Unit, onRetry: () -> Unit) {
                     Text(stringResource(R.string.connecting, s.receiver.name), style = MaterialTheme.typography.titleLarge)
                 }
             }
-            is Status.Playing -> NowPlaying(s.receiver, onStop)
+            is Status.Playing -> NowPlaying(s.receiver, onStop, compact, stopFocus)
             is Status.Failed -> Card {
                 Text(
                     stringResource(R.string.failed, s.message),
@@ -218,7 +283,7 @@ private fun Card(content: @Composable androidx.compose.foundation.layout.ColumnS
 }
 
 @Composable
-private fun NowPlaying(receiver: Receiver, onStop: () -> Unit) {
+private fun NowPlaying(receiver: Receiver, onStop: () -> Unit, compact: Boolean, stopFocus: FocusRequester) {
     val colors = MaterialTheme.colorScheme
     Surface(shape = RoundedCornerShape(40.dp), color = colors.primaryContainer, modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -226,7 +291,7 @@ private fun NowPlaying(receiver: Receiver, onStop: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Mascot(Modifier.size(132.dp), playing = true)
+            Mascot(Modifier.size(if (compact) 88.dp else 132.dp), playing = true)
             Text(stringResource(R.string.playing_on), style = MaterialTheme.typography.labelLarge, color = colors.onPrimaryContainer)
             Text(receiver.name, style = MaterialTheme.typography.displaySmallEmphasized, color = colors.onPrimaryContainer)
             LinearWavyProgressIndicator(Modifier.fillMaxWidth().height(14.dp))
@@ -234,7 +299,11 @@ private fun NowPlaying(receiver: Receiver, onStop: () -> Unit) {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.error)
             }
             Volume()
-            Button(onClick = onStop, shapes = ButtonDefaults.shapes(), modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Button(
+                onClick = onStop,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth().height(56.dp).focusRequester(stopFocus).focusRing(CircleShape),
+            ) {
                 Icon(painterResource(R.drawable.ic_stop), null)
                 Spacer(Modifier.size(8.dp))
                 Text(stringResource(R.string.stop), style = MaterialTheme.typography.titleMedium)
@@ -313,12 +382,19 @@ private fun kind(r: Receiver): Int = when {
 }
 
 @Composable
-private fun ReceiverRow(receiver: Receiver, active: Boolean, shape: Shape, enabled: Boolean, onClick: () -> Unit) {
+private fun ReceiverRow(
+    receiver: Receiver,
+    active: Boolean,
+    shape: Shape,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     Surface(
         shape = shape,
         color = if (active) colors.secondaryContainer else colors.surfaceContainer,
-        modifier = Modifier.fillMaxWidth().clip(shape).clickable(enabled = enabled && !active, onClick = onClick),
+        modifier = modifier.fillMaxWidth().focusRing(shape).clip(shape).clickable(enabled = enabled && !active, onClick = onClick),
     ) {
         Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(

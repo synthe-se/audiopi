@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" width="320" height="180">
+  <!-- Onde's Android TV banner: the mascot and the name on the petrol tile -->
+  <rect width="320" height="180" fill="#0E5E68"/>
+  <g transform="translate(26,32) scale(2.4)">
+  <g fill="none" stroke-linecap="round">
+    <path d="M9.6,25.4a8,8 0 0 0 0,11.2" stroke="#E98B79" stroke-width="2.2"/>
+    <path d="M5.8,22.2a12.5,12.5 0 0 0 0,17.6" stroke="#6F93D9" stroke-width="2.2"/>
+    <path d="M38.4,25.4a8,8 0 0 1 0,11.2" stroke="#E98B79" stroke-width="2.2"/>
+    <path d="M42.2,22.2a12.5,12.5 0 0 1 0,17.6" stroke="#6F93D9" stroke-width="2.2"/>
+  </g>
+  <rect x="13" y="8" width="22" height="34" rx="6" fill="#F2F0EA"/>
+  <g fill="none" stroke="#0E5E68" stroke-linecap="round">
+    <path d="M17.3,18.4a2.3,2.3 0 0 1 4.4,0M26.3,18.4a2.3,2.3 0 0 1 4.4,0" stroke-width="1.7"/>
+    <circle cx="24" cy="31" r="6.3" stroke-width="1.8"/>
+  </g>
+  <circle cx="24" cy="31" r="2.1" fill="#0E5E68"/>
+  <g fill="#E6A49A" fill-opacity="0.85">
+    <ellipse cx="16.6" cy="22.2" rx="1.9" ry="1.15"/>
+    <ellipse cx="31.4" cy="22.2" rx="1.9" ry="1.15"/>
+  </g>
+</g>
+  <text x="156" y="108" font-family="Avenir Next" font-weight="700" font-size="48" fill="#F2F0EA">Onde</text>
+</svg>

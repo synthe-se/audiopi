@@ -82,6 +82,23 @@ any AirPlay speaker it finds: audiopi, a Mac with AirPlay Receiver on, an Apple 
 plays, the phone goes quiet, its volume keys drive the speaker (a remote media session), and
 switching speakers keeps the capture: nothing on the phone is interrupted.
 
+- **Android TV** (Android 10+): the same app, in the TV launcher with its banner, laid out
+  in two columns and driven by the remote. The TV's sound goes to the speaker the same way;
+  tested on a Mecool KM2 (Android 14). Android TV sends the remote's volume keys to the TV
+  over HDMI-CEC, where no app sees them. Allowed once to write secure settings, Onde turns
+  CEC volume control off while it streams: the keys then move the box's own (muted) volume,
+  which Onde turns into the speaker's, and everything is put back when it stops.
+
+  ```bash
+  adb shell pm grant se.synthe.onde android.permission.WRITE_SECURE_SETTINGS
+  ```
+
+  Without it, the speaker's volume is Onde's slider, and the keys stay the TV's.
+
+<p align="center">
+  <img src="docs/onde-tv.png" width="620" alt="Onde on Android TV" />
+</p>
+
 - **Delay**: 0.3 s to aird by default (0.5, 1 or 2 s in the settings); Apple receivers take
   2 s. Video apps cannot compensate it: Android only lets system components be audio outputs
   (see [#1](https://github.com/synthe-se/audiopi/issues/1) for the API on its way).
