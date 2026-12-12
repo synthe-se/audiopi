@@ -55,25 +55,42 @@ One static binary (~900 KB, no C library linked in) in `aird/`:
 | Module | Does |
 |--------|------|
 | `net::mdns` | mDNS responder: `_airplay._tcp`, `_raop._tcp`, `<name>.local` |
-| `airplay::rtsp`, `session` | the RTSP control connection and its requests |
-| `airplay::pairing`, `secure` | transient pair-setup (SRP-6a, 3072-bit, SHA-512), the ChaCha20-Poly1305 channel |
+| `airplay::session` | the RTSP requests of a session: pairing, fp-setup, SETUP, RECORD, volume, teardown |
 | `airplay::fairplay` | the constant fp-setup replies (as shairport-sync) |
-| `airplay::bplist`, `tlv8` | binary plists, TLV8 |
-| `net::ptp` | PTP follower (ports 319/320) for the sender's clock, as nqptp |
+| `net::ptp` | PTP follower (ports 319/320) for Apple senders' clocks, as nqptp |
+| `net::ntp` | NTP timing for senders without PTP (airsend, older senders) |
 | `audio::decoder` | AAC-LC and ALAC (symphonia) |
-| `audio::player` | buffered (type 103, TCP) and realtime (type 96, UDP) streams, played on the PTP clock with per-sample drift trimming |
+| `audio::player` | buffered (type 103, TCP) and realtime (type 96, UDP) streams, played on the sender's clock with per-sample drift trimming |
 | `audio::alsa` | ALSA playback straight on the kernel's ioctls, no libasound |
+
+The protocol itself is `crates/airplay`, shared with the sender: binary plists, TLV8,
+SRP-6a pair-setup (3072-bit, SHA-512) on both sides, the ChaCha20-Poly1305 channel, RTSP
+server and client.
 
 ```bash
 aird [run] [--name NAME] [--iface IFACE] [--key PATH] [--card N] [-v]
 aird tone [HZ] [SECONDS]          # a sine through the DAC
 ```
 
-Rust edition 2024, clippy `pedantic` + `nursery` denied, no `unwrap`, every `unsafe`
-documented. `make check` runs fmt, clippy (host and Pi) and the tests.
-
 Volume: the DAC's `Digital` control sets the ceiling (85 %, −15.5 dB, restored at boot by
-`S30audio`); the sender's volume applies on top, −30…0 dB.
+`S30audio`); the sender's volume (−30…0 dB) applies on top, 1:1 down to −15 dB and three
+times steeper below, so that its lowest steps are really quiet; −30 is silence.
+
+## airsend
+
+The sender, as a library (Onde's engine) and a CLI: transient pairing, NTP timing (it
+answers the receiver's clock requests), realtime ALAC with sync packets, silence while the
+source is quiet, and a slew-limited timeline that receivers never see jump. It plays to
+aird and to Apple's receivers (a Mac with AirPlay Receiver on).
+
+```bash
+airsend HOST[:PORT] [--file FILE.wav | --tone HZ] [--seconds N] [--volume DB] [--latency MS] [--name NAME] [-v]
+cargo run --release -p airsend -- audiopi.local --tone 440 --seconds 3
+```
+
+All of the Rust is one workspace: edition 2024, clippy `all`, `pedantic` and `nursery`
+denied, no `unwrap`, every `unsafe` documented. `make check` runs fmt, clippy (host and Pi)
+and the tests.
 
 ## Onde (Android)
 
@@ -82,23 +99,6 @@ any AirPlay speaker it finds: audiopi, a Mac with AirPlay Receiver on, an Apple 
 plays, the phone goes quiet, its volume keys drive the speaker (a remote media session), and
 switching speakers keeps the capture: nothing on the phone is interrupted.
 
-- **Android TV** (Android 10+): the same app, in the TV launcher with its banner, laid out
-  in two columns and driven by the remote. The TV's sound goes to the speaker the same way;
-  tested on a Mecool KM2 (Android 14). Android TV sends the remote's volume keys to the TV
-  over HDMI-CEC, where no app sees them. Allowed once to write secure settings, Onde turns
-  CEC volume control off while it streams: the keys then move the box's own (muted) volume,
-  which Onde turns into the speaker's, and everything is put back when it stops.
-
-  ```bash
-  adb shell pm grant se.synthe.onde android.permission.WRITE_SECURE_SETTINGS
-  ```
-
-  Without it, the speaker's volume is Onde's slider, and the keys stay the TV's.
-
-<p align="center">
-  <img src="docs/onde-tv.png" width="620" alt="Onde on Android TV" />
-</p>
-
 - **Delay**: 0.3 s to aird by default (0.5, 1 or 2 s in the settings); Apple receivers take
   2 s. Video apps cannot compensate it: Android only lets system components be audio outputs
   (see [#1](https://github.com/synthe-se/audiopi/issues/1) for the API on its way).
@@ -106,9 +106,26 @@ switching speakers keeps the capture: nothing on the phone is interrupted.
   airsend's Rust engine behind BoltFFI's JNI bindings (`Sender(host, port, name, volumeDb,
   latencyMs)`, `push(ShortArray)`).
 
+**Android TV** (Android 10+): the same app, in the TV launcher with its banner, laid out
+in two columns and driven by the remote. The TV's sound goes to the speaker the same way;
+tested on a Mecool KM2 (Android 14). Android TV sends the remote's volume keys to the TV
+over HDMI-CEC, where no app sees them. Allowed once to write secure settings, Onde turns
+CEC volume control off while it streams: the keys then move the box's own (muted) volume,
+which Onde turns into the speaker's, and everything is put back when it stops.
+
+```bash
+adb shell pm grant se.synthe.onde android.permission.WRITE_SECURE_SETTINGS
+```
+
+Without it, the speaker's volume is Onde's slider, and the keys stay the TV's.
+
+<p align="center">
+  <img src="docs/onde-tv.png" width="620" alt="Onde on Android TV" />
+</p>
+
 ```bash
 make onde           # the engine for the four Android ABIs, then the APK
-make onde-install   # onto the phone adb sees
+make onde-install   # through adb; SERIAL=... among several devices
 ```
 
 ## Build
@@ -120,7 +137,7 @@ rustup with `arm-unknown-linux-musleabihf`), natively on arm64.
 make image          # aird + Buildroot 2026.11 -> build_output/sdcard.img
 make flash DISK=disk4
 make deploy         # a new aird onto the running Pi, restarted
-make check          # aird: fmt, clippy, tests
+make check          # the Rust workspace: fmt, clippy, tests
 make connect        # ssh root@audiopi.local
 make log            # follow /var/log/aird.log
 ```
@@ -139,7 +156,7 @@ MIT (`LICENCE`), except `br2-external/board/audiopi/post-image.sh` and `genimage
 Buildroot's Raspberry Pi files (GPL-2.0-or-later).
 
 The protocol knowledge owes much to [shairport-sync](https://github.com/mikebrady/shairport-sync)
-(the fp-setup replies in `airplay/fairplay.rs` are its constants; the SETUP flow, the packet
+(the fp-setup replies in `aird/src/airplay/fairplay.rs` are its constants; the SETUP flow, the packet
 formats and the realtime anchoring follow its code), to
 [nqptp](https://github.com/mikebrady/nqptp) (the PTP follower and its wake-up sequence), and to
 [OwnTone](https://github.com/owntone/owntone-server) (the sender's sequence, NTP timing and
