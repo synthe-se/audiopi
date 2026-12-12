@@ -1,0 +1,19 @@
+# audiopi: Raspberry Pi 1 Model B rev 2, HiFiBerry Amp2 wired to P1 and to the I2S header
+# (P6 on this board's silkscreen, P5 in the documentation: GPIO28-31, ALT2).
+start_file=start.elf
+fixup_file=fixup.dat
+kernel=zImage
+
+# Headless: the smallest GPU split
+gpu_mem=16
+disable_overscan=1
+disable_splash=1
+
+# No on-board audio (PWM jack); I2C for the Amp2's TAS5756M, the HiFiBerry DAC+ overlay
+# (the Amp2 is driven as a DAC+). The board's device tree already routes I2S to GPIO28-31.
+dtparam=audio=off
+dtparam=i2c_arm=on
+dtoverlay=hifiberry-dacplus
+
+# Serial console on P1 pins 8/10
+enable_uart=1

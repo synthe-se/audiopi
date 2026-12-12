@@ -1,0 +1,28 @@
+#!/bin/sh
+# aird, the AirPlay 2 receiver, in the background; its log in /var/log/aird.log.
+
+DAEMON=/usr/bin/aird
+PIDFILE=/var/run/aird.pid
+LOG=/var/log/aird.log
+AIRD_ARGS="--name audiopi"
+[ -r /etc/default/aird ] && . /etc/default/aird
+
+start() {
+	printf 'Starting aird: '
+	# sh execs aird: the pid recorded is aird's.
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
+		-c "exec $DAEMON $AIRD_ARGS >>$LOG 2>&1" && echo OK || echo FAIL
+}
+
+stop() {
+	printf 'Stopping aird: '
+	start-stop-daemon -K -q -p "$PIDFILE" && rm -f "$PIDFILE" && echo OK || echo FAIL
+	sleep 1
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

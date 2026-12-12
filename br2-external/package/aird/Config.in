@@ -1,0 +1,6 @@
+config BR2_PACKAGE_AIRD
+	bool "aird"
+	help
+	  AirPlay 2 audio receiver (Rust, static), started at boot.
+	  Built outside Buildroot by `make aird` (cargo in the builder),
+	  installed from build_output/aird/.

@@ -1,0 +1,14 @@
+# Build output (sdcard.img) and the source tarball cache
+/build_output/
+/build/
+
+# root's SSH keys, baked into the image (device/*.example is the template)
+device/authorized_keys
+
+# Rust
+target/
+
+# macOS
+.DS_Store
+# Wi-Fi credentials, baked into the image (device/wpa_supplicant.conf.example is the template)
+device/wpa_supplicant.conf

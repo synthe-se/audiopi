@@ -1,0 +1,41 @@
+#!/bin/sh
+# Wi-Fi on wlan0 when /etc/wpa_supplicant.conf exists: WPA, then DHCP in the background
+# (aird waits for the address).
+
+CONF=/etc/wpa_supplicant.conf
+IFACE=wlan0
+
+start() {
+	[ -r "$CONF" ] || exit 0
+	printf 'Starting Wi-Fi: '
+	# The dongle's driver comes from mdev's coldplug: give it a few seconds.
+	n=0
+	while [ ! -d /sys/class/net/$IFACE ] && [ $n -lt 10 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	if [ ! -d /sys/class/net/$IFACE ]; then
+		echo "no $IFACE"
+		exit 0
+	fi
+	ip link set $IFACE up
+	wpa_supplicant -B -i $IFACE -c "$CONF" -P /var/run/wpa_supplicant.pid &&
+		udhcpc -b -S -i $IFACE -x hostname:"$(hostname)" -p /var/run/udhcpc.$IFACE.pid &&
+		echo OK || echo FAIL
+}
+
+stop() {
+	printf 'Stopping Wi-Fi: '
+	for p in /var/run/udhcpc.$IFACE.pid /var/run/wpa_supplicant.pid; do
+		[ -f "$p" ] && kill "$(cat "$p")" 2>/dev/null
+		rm -f "$p"
+	done
+	echo OK
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart|reload) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Mixer state: restored from /etc/asound.state when saved (alsactl store), else a safe
+# volume. The Amp2's DAC starts at 0 dB, loud.
+
+case "$1" in
+start)
+	if [ -f /etc/asound.state ]; then
+		alsactl -f /etc/asound.state restore
+	else
+		amixer -q -c 0 sset Digital 85%
+	fi
+	;;
+stop)
+	alsactl -f /etc/asound.state store
+	;;
+restart|reload)
+	"$0" stop
+	"$0" start
+	;;
+*)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+	;;
+esac

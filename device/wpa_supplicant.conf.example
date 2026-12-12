@@ -1,0 +1,7 @@
+# Copy to device/wpa_supplicant.conf (kept out of git), fill in, then make image.
+country=FR
+
+network={
+	ssid="your network"
+	psk="your passphrase"
+}

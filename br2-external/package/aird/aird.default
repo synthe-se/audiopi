@@ -1,0 +1,3 @@
+# aird's arguments: --name NAME (what senders list), --iface IFACE (default: the
+# default route's), --card N, -v (log every request)
+AIRD_ARGS="--name audiopi"
