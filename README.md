@@ -12,12 +12,6 @@ feeds it from Android. All of AirPlay 2 written here, in Rust:
 | `onde/` | **Onde**, the Android app: what the phone plays, on any AirPlay speaker |
 | `br2-external/` | the Buildroot tree for the Pi |
 
-<p align="center">
-  <img src="docs/onde-speakers.png" width="300" alt="Onde: the speakers on the network" />
-  &nbsp;&nbsp;
-  <img src="docs/onde-playing.png" width="300" alt="Onde playing on audiopi" />
-</p>
-
 ## Hardware
 
 | Part | Detail |
@@ -98,6 +92,10 @@ Onde captures what the phone plays (`AudioPlaybackCapture`, Android 10+) and str
 any AirPlay speaker it finds: audiopi, a Mac with AirPlay Receiver on, an Apple TV. While it
 plays, the phone goes quiet, its volume keys drive the speaker (a remote media session), and
 switching speakers keeps the capture: nothing on the phone is interrupted.
+
+<p align="center">
+  <img src="docs/onde-playing.png" width="300" alt="Onde playing on audiopi" />
+</p>
 
 - **Delay**: 0.3 s to aird by default (0.5, 1 or 2 s in the settings); Apple receivers take
   2 s. Video apps cannot compensate it: Android only lets system components be audio outputs
