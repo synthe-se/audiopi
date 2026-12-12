@@ -1,0 +1,6 @@
+<resources>
+    <!-- Onde's palette, maison's and iris's: petrol, cream, cheeks, and the two accents -->
+    <color name="petrol">#0E5E68</color>
+    <color name="cream">#F2F0EA</color>
+    <color name="ic_launcher_background">#0E5E68</color>
+</resources>

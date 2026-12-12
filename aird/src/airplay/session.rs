@@ -1,14 +1,17 @@
 //! One sender's control connection: pairing, then the RTSP requests of a playback session.
 
-use super::bplist::{Value, dict};
-use super::pairing::{PairSetup, SessionKey, Step};
-use super::rtsp::{Connection, Request, Response};
-use super::secure::Channel;
 use super::{FEATURES, MODEL, Receiver, SOURCE_VERSION, fairplay};
 use crate::audio::player::{self, Anchor, Player, Stream};
 use crate::log::{debug, info};
+use airplay::bplist::Value;
+use airplay::dict;
+use airplay::rtsp::{Connection, Request, Response};
+use airplay::secure::Channel;
+use airplay::srp::{PairSetup, SessionKey, Step};
 use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// AirPlay's volume when the sender has not set one yet: −30 (quietest) … 0 dB.
@@ -24,6 +27,16 @@ struct Session<'a> {
     secret: Option<SessionKey>,
     player: Option<Player>,
     volume_db: f32,
+    /// NTP timing: the clock followed, and the flag that stops following it
+    ntp: Option<(u64, Arc<AtomicBool>)>,
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        if let Some((_, stop)) = &self.ntp {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn serve(rx: &Receiver, stream: TcpStream) {
@@ -38,6 +51,7 @@ pub fn serve(rx: &Receiver, stream: TcpStream) {
         secret: None,
         player: None,
         volume_db: DEFAULT_VOLUME_DB,
+        ntp: None,
     };
     loop {
         let req = match conn.read_request() {
@@ -57,12 +71,7 @@ pub fn serve(rx: &Receiver, stream: TcpStream) {
         if !conn.encrypted()
             && let Some(secret) = &s.secret
         {
-            conn.encrypt(Channel::accessory(
-                secret,
-                "Control-Salt",
-                "Control-Read-Encryption-Key",
-                "Control-Write-Encryption-Key",
-            ));
+            conn.encrypt(Channel::control(secret, true));
         }
     }
     debug!("{}: closed", s.peer);
@@ -78,6 +87,10 @@ impl Session<'_> {
             ("GET", "/info") => self.info(req),
             ("POST", "/pair-setup") => match self.pair_setup.step(&req.body) {
                 Step::Reply(b) => Response::octets(b),
+                Step::Failed { reply, reason } => {
+                    info!("{}: pair-setup: {reason}", self.peer);
+                    Response::octets(reply)
+                }
                 Step::Done { reply, key } => {
                     debug!("{}: paired", self.peer);
                     self.secret = Some(key);
@@ -156,7 +169,8 @@ impl Session<'_> {
         else {
             return Response::status(400);
         };
-        let (player, ports) = match Player::start(&self.rx.ptp, self.rx.card, &shk, kind) {
+        let ntp_clock = self.ntp.as_ref().map(|(id, _)| *id);
+        let (player, ports) = match Player::start(&self.rx.ptp, self.rx.card, &shk, kind, ntp_clock) {
             Ok(x) => x,
             Err(e) => {
                 info!("player: {e}");
@@ -179,7 +193,7 @@ impl Session<'_> {
     }
 
     /// Phase 1: the timing protocol and an event channel.
-    fn setup_session(&self, b: &Value) -> Response {
+    fn setup_session(&mut self, b: &Value) -> Response {
         let timing = b.get("timingProtocol").and_then(Value::as_str).unwrap_or("?");
         info!(
             "{}: session from {:?} ({}), timing {timing}",
@@ -187,8 +201,23 @@ impl Session<'_> {
             b.get("name").and_then(Value::as_str).unwrap_or("?"),
             b.get("model").and_then(Value::as_str).unwrap_or("?"),
         );
-        if timing != "PTP" {
-            return Response::status(453);
+        match timing {
+            "PTP" => {}
+            "NTP" => {
+                let port = b.get("timingPort").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+                let sender =
+                    self.peer.parse::<SocketAddr>().ok().zip(port).map(|(a, p)| SocketAddr::new(a.ip(), p));
+                let Some(sender) = sender else { return Response::status(400) };
+                let stop = Arc::new(AtomicBool::new(false));
+                match crate::net::ntp::follow(Arc::clone(&self.rx.ptp), sender, Arc::clone(&stop)) {
+                    Ok(id) => self.ntp = Some((id, stop)),
+                    Err(e) => {
+                        info!("ntp: {e}");
+                        return Response::status(500);
+                    }
+                }
+            }
+            _ => return Response::status(453),
         }
         let Ok(event_port) = event_channel() else { return Response::status(500) };
         let ip = Value::from(self.rx.id.ipv4.to_string());

@@ -15,12 +15,14 @@ pub enum Value {
 }
 
 impl Value {
+    #[must_use]
     pub fn get(&self, key: &str) -> Option<&Self> {
         match self {
             Self::Dict(d) => d.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
+    #[must_use]
     pub const fn as_int(&self) -> Option<i128> {
         match *self {
             Self::Int(i) => Some(i),
@@ -28,24 +30,29 @@ impl Value {
             _ => None,
         }
     }
+    #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         self.as_int().and_then(|i| u64::try_from(i).ok())
     }
+    #[must_use]
     pub fn as_u32(&self) -> Option<u32> {
         self.as_int().and_then(|i| u32::try_from(i).ok())
     }
+    #[must_use]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
             _ => None,
         }
     }
+    #[must_use]
     pub fn as_data(&self) -> Option<&[u8]> {
         match self {
             Self::Data(d) => Some(d),
             _ => None,
         }
     }
+    #[must_use]
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(a) => Some(a),
@@ -79,13 +86,13 @@ macro_rules! int_value {
 }
 int_value!(u8, u16, u32, u64, i32, i64);
 
-/// `dict! { "a" => 1u8, "b" => "x" }`
+/// `dict! { "a" => 1u8, "b" => "x" }`: a [`Value::Dict`], values converted with `From`.
+#[macro_export]
 macro_rules! dict {
     ($($k:expr => $v:expr),* $(,)?) => {
-        $crate::airplay::bplist::Value::Dict(vec![$(($k.to_string(), $crate::airplay::bplist::Value::from($v))),*])
+        $crate::bplist::Value::Dict(vec![$(($k.to_string(), $crate::bplist::Value::from($v))),*])
     };
 }
-pub(crate) use dict;
 
 #[derive(Debug)]
 pub struct Error(&'static str);
@@ -107,6 +114,12 @@ fn usize_of(v: u64) -> Result<usize, Error> {
     usize::try_from(v).map_err(|_| Error("size out of range"))
 }
 
+/// Parses a `bplist00` document.
+///
+/// # Errors
+///
+/// When `data` is not a well-formed binary plist: bad header or trailer, references or
+/// lengths out of range, unknown object types, nesting deeper than 64.
 pub fn parse(data: &[u8]) -> Result<Value, Error> {
     let (magic, rest) = data.split_at_checked(8).ok_or(Error("too short"))?;
     if magic != b"bplist00" || rest.len() < 32 {
@@ -232,6 +245,7 @@ impl Reader<'_> {
 }
 
 /// Serializes `v`, objects written depth-first with the top one first.
+#[must_use]
 pub fn write(v: &Value) -> Vec<u8> {
     fn count(v: &Value) -> usize {
         1 + match v {

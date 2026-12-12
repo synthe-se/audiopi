@@ -1,0 +1,19 @@
+[package]
+name = "airsend-ffi"
+description = "airsend for Kotlin (and Swift): the sender engine behind BoltFFI bindings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "airsend"
+crate-type = ["cdylib", "staticlib", "lib"]
+
+[dependencies]
+airsend = { path = "../../airsend" }
+boltffi = "0.32"
+
+[lints]
+workspace = true

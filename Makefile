@@ -45,10 +45,8 @@ DOCKER_RUN = docker run --rm \
 	-w /work \
 	$(BUILDER_IMAGE)
 DOCKER_RUN_IT = $(subst docker run --rm,docker run --rm -it,$(DOCKER_RUN))
-# cargo reads .cargo/config.toml (the Pi's linker and CPU) from the working directory
-DOCKER_RUN_AIRD = $(subst -w /work,-w /work/aird,$(DOCKER_RUN))
 
-.PHONY: help all builder buildroot defconfig aird check image menuconfig linux-menuconfig \
+.PHONY: help all builder buildroot defconfig aird check onde onde-install image menuconfig linux-menuconfig \
         savedefconfig shell flash deploy connect log clean distclean
 
 .DEFAULT_GOAL := help
@@ -75,16 +73,25 @@ defconfig: buildroot ## Load br2-external/configs/audiopi_defconfig
 	$(DOCKER_RUN) $(BR_MAKE) audiopi_defconfig
 
 aird: builder | $(OUT) ## Build aird for the Pi -> build_output/aird/aird
-	$(DOCKER_RUN_AIRD) cargo build --release --locked --target $(RUST_TARGET)
+	$(DOCKER_RUN) cargo build --release --locked -p aird --target $(RUST_TARGET)
 	@mkdir -p $(OUT)/aird
 	$(DOCKER_RUN) cp /cargo-target/$(RUST_TARGET)/release/aird /work/$(AIRD_BIN)
 	@ls -lh $(AIRD_BIN)
 
-check: builder ## aird: formatting, clippy (host and Pi), tests
-	$(DOCKER_RUN_AIRD) sh -c 'cargo fmt --check && \
-		cargo clippy --locked --all-targets && \
-		cargo clippy --locked --all-targets --target $(RUST_TARGET) && \
-		cargo test --locked'
+check: builder ## Rust workspace: formatting, clippy (host and Pi), tests
+	$(DOCKER_RUN) sh -c 'cargo fmt --all --check && \
+		cargo clippy --locked --workspace --all-targets && \
+		cargo clippy --locked --workspace --all-targets --target $(RUST_TARGET) && \
+		cargo test --locked --workspace'
+
+# Onde: airsend's engine for Android (BoltFFI: jniLibs + Kotlin bindings), then the APK.
+ANDROID_NDK_HOME ?= $(HOME)/Library/Android/sdk/ndk/30.0.16248370
+onde: ## Build Onde, the Android app -> onde/app/build/outputs/apk/debug/
+	cd crates/airsend-ffi && ANDROID_NDK_HOME=$(ANDROID_NDK_HOME) boltffi pack android --release
+	cd onde && ./gradlew assembleDebug
+
+onde-install: onde ## Install Onde through adb (SERIAL= picks a device among several)
+	adb $(if $(SERIAL),-s $(SERIAL)) install -r onde/app/build/outputs/apk/debug/app-debug.apk
 
 image: defconfig aird ## Build everything -> build_output/sdcard.img
 	$(DOCKER_RUN) sh -c '$(BR_MAKE) aird-rebuild all && cp /out/images/sdcard.img /work/$(OUT)/'

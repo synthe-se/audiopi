@@ -37,8 +37,10 @@ const RESYNC_NS: i64 = 50_000_000;
 const START_MARGIN_NS: u64 = 40_000_000;
 /// Socket reads wake up this often to notice a stop.
 const POLL: Duration = Duration::from_millis(500);
-/// Realtime sync packets: the type, and shairport-sync's latency correction (frames).
-const SYNC_PACKET: u8 = 215;
+/// Realtime sync packets: PTP (215) and NTP (212) ones, and shairport-sync's latency
+/// correction for the PTP ones (frames).
+const SYNC_PTP: u8 = 215;
+const SYNC_NTP: u8 = 212;
 const REALTIME_FUDGE: u32 = 11_025;
 /// Unity gain in Q16.
 const UNITY: i32 = 1 << 16;
@@ -101,7 +103,14 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
 
 impl Player {
     /// Opens the stream's data and control ports and starts its threads.
-    pub fn start(ptp: &Arc<Ptp>, card: u32, shk: &[u8; 32], kind: Stream) -> io::Result<(Self, Ports)> {
+    /// `ntp_clock`: the clock id NTP timing follows, when the sender uses it.
+    pub fn start(
+        ptp: &Arc<Ptp>,
+        card: u32,
+        shk: &[u8; 32],
+        kind: Stream,
+        ntp_clock: Option<u64>,
+    ) -> io::Result<(Self, Ports)> {
         let inner = Arc::new(Inner {
             st: Mutex::new(State {
                 frames: VecDeque::new(),
@@ -128,7 +137,7 @@ impl Player {
                 let data = sock.local_addr()?.port();
                 let (rx, sync) = (Arc::clone(&inner), Arc::clone(&inner));
                 spawn("audio-rx", move || rx.receive_udp(&sock))?;
-                spawn("audio-sync", move || sync.sync_packets(&control))?;
+                spawn("audio-sync", move || sync.sync_packets(&control, ntp_clock))?;
                 Ports { data, ..ports }
             }
             Stream::Buffered => {
@@ -179,12 +188,24 @@ impl Player {
         });
     }
 
-    /// AirPlay volume: −30 (quietest) … 0 dB, −144 for mute; applied as is, in dB.
-    pub fn set_volume(&self, db: f32) {
-        let gain = if db <= -30.0 { 0.0 } else { 10f32.powf(db.min(0.0) / 20.0) };
+    /// AirPlay volume: −30 (quietest) … 0 dB, −144 for mute. See [`gain_db`].
+    pub fn set_volume(&self, airplay_db: f32) {
+        let gain = gain_db(airplay_db).map_or(0.0, |db| 10f32.powf(db / 20.0));
         #[expect(clippy::cast_possible_truncation, reason = "0 ≤ gain ≤ 1, × 2¹⁶ fits an i32")]
         let q16 = (gain * 65536.0).round() as i32;
         lock(&self.inner.st).gain_q16 = q16;
+    }
+}
+
+/// The attenuation for an AirPlay volume, `None` for silence. The upper half of the range
+/// (−15 … 0) is applied as is; the lower half falls three times as fast, down to −60 dB, so
+/// that the quietest steps are really quiet.
+fn gain_db(airplay_db: f32) -> Option<f32> {
+    const KNEE: f32 = -15.0;
+    match airplay_db {
+        v if v <= -30.0 => None,
+        v if v >= KNEE => Some(v.min(0.0)),
+        v => Some((v - KNEE).mul_add(3.0, KNEE)),
     }
 }
 
@@ -335,20 +356,30 @@ impl Inner {
         }
     }
 
-    /// Realtime anchoring: a sync packet maps an RTP frame to an instant of the sender's PTP
-    /// clock. As in shairport-sync, the frame to anchor is `frame_1 − 11025`.
-    fn sync_packets(&self, sock: &UdpSocket) {
+    /// Realtime anchoring: a sync packet maps an RTP frame to an instant of the sender's
+    /// clock. PTP (215): `frame_1 | ns | frame_2 | clock id`, the frame to anchor being
+    /// `frame_1 − 11025` as in shairport-sync. NTP (212): `frame now | NTP time | frame sent`,
+    /// on the clock `ntp_clock` follows.
+    fn sync_packets(&self, sock: &UdpSocket, ntp_clock: Option<u64>) {
         let mut buf = [0u8; 2048];
         while !self.stopped() {
             let Ok(n) = sock.recv(&mut buf) else { continue };
             let p = &buf[..n];
-            if p.get(1) != Some(&SYNC_PACKET) {
-                continue;
-            }
-            let (Some(frame_1), Some(net_ns), Some(clock_id)) = (be32(p, 4), be64(p, 8), be64(p, 20)) else {
-                continue;
+            let anchor = match (p.get(1).copied(), ntp_clock) {
+                (Some(SYNC_PTP), _) => match (be32(p, 4), be64(p, 8), be64(p, 20)) {
+                    (Some(frame_1), Some(net_ns), Some(clock_id)) => {
+                        Anchor { rtp: frame_1.wrapping_sub(REALTIME_FUDGE), net_ns, clock_id }
+                    }
+                    _ => continue,
+                },
+                (Some(SYNC_NTP), Some(clock_id)) => match (be32(p, 4), be64(p, 8)) {
+                    (Some(rtp), Some(t)) => Anchor { rtp, net_ns: crate::net::ntp::ntp_ns(t), clock_id },
+                    _ => continue,
+                },
+                _ => continue,
             };
-            let anchor = Anchor { rtp: frame_1.wrapping_sub(REALTIME_FUDGE), net_ns, clock_id };
+            let clock_id = anchor.clock_id;
+            let net_ns = anchor.net_ns;
             let mut st = lock(&self.st);
             // These come every second: start over only when the timeline really moved.
             let moved = st.anchor.is_none_or(|old| {
@@ -580,6 +611,17 @@ mod tests {
         assert!(!seq_lt(2, 1));
         assert!(seq_lt(0x7F_FFFF, 0));
         assert!(seq_le(5, 5));
+    }
+
+    #[test]
+    fn volume_curve() {
+        assert_eq!(gain_db(0.0), Some(0.0));
+        assert_eq!(gain_db(-10.0), Some(-10.0));
+        assert_eq!(gain_db(-15.0), Some(-15.0));
+        assert_eq!(gain_db(-20.0), Some(-30.0));
+        assert_eq!(gain_db(-29.0), Some(-57.0));
+        assert_eq!(gain_db(-30.0), None);
+        assert_eq!(gain_db(-144.0), None);
     }
 
     #[test]

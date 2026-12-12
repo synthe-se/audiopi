@@ -147,6 +147,23 @@ impl Ptp {
         Ok(ptp)
     }
 
+    /// Records an offset measured by other means (NTP timing) for `clock_id`.
+    pub fn set(&self, clock_id: u64, offset_ns: i64) {
+        let now = now_ns();
+        let mut st = lock(&self.st);
+        let c = st.clocks.entry(clock_id).or_default();
+        c.samples.clear();
+        c.samples.push_back(offset_ns);
+        c.offset_ns = offset_ns;
+        c.updated_ns = now;
+        drop(st);
+    }
+
+    /// Whether `clock_id` is followed now.
+    pub fn has(&self, clock_id: u64) -> bool {
+        self.offset(clock_id).is_some()
+    }
+
     /// `clock_id`'s time minus ours, if that clock is followed.
     pub fn offset(&self, clock_id: u64) -> Option<i64> {
         let st = lock(&self.st);

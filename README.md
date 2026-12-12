@@ -1,7 +1,22 @@
 # audiopi
 
-An AirPlay 2 speaker from a Raspberry Pi 1 Model B and a HiFiBerry Amp2: a Buildroot
-system around **aird**, a from-scratch AirPlay 2 receiver in Rust.
+An AirPlay 2 speaker from a Raspberry Pi 1 Model B and a HiFiBerry Amp2, and the app that
+feeds it from Android. All of AirPlay 2 written here, in Rust:
+
+| Part | What |
+|------|------|
+| `aird/` | the receiver: a Buildroot system on the Pi plays it |
+| `airsend/` | the sender: pairing, NTP clock, realtime ALAC; a CLI too |
+| `crates/airplay/` | what both share: binary plists, TLV8, SRP pairing (both sides), the encrypted channel, RTSP (both sides) |
+| `crates/airsend-ffi/` | the sender for Kotlin, through [BoltFFI](https://boltffi.dev) |
+| `onde/` | **Onde**, the Android app: what the phone plays, on any AirPlay speaker |
+| `br2-external/` | the Buildroot tree for the Pi |
+
+<p align="center">
+  <img src="docs/onde-speakers.png" width="300" alt="Onde: the speakers on the network" />
+  &nbsp;&nbsp;
+  <img src="docs/onde-playing.png" width="300" alt="Onde playing on audiopi" />
+</p>
 
 ## Hardware
 
@@ -60,6 +75,25 @@ documented. `make check` runs fmt, clippy (host and Pi) and the tests.
 Volume: the DAC's `Digital` control sets the ceiling (85 %, −15.5 dB, restored at boot by
 `S30audio`); the sender's volume applies on top, −30…0 dB.
 
+## Onde (Android)
+
+Onde captures what the phone plays (`AudioPlaybackCapture`, Android 10+) and streams it to
+any AirPlay speaker it finds: audiopi, a Mac with AirPlay Receiver on, an Apple TV. While it
+plays, the phone goes quiet, its volume keys drive the speaker (a remote media session), and
+switching speakers keeps the capture: nothing on the phone is interrupted.
+
+- **Delay**: 0.3 s to aird by default (0.5, 1 or 2 s in the settings); Apple receivers take
+  2 s. Video apps cannot compensate it: Android only lets system components be audio outputs
+  (see [#1](https://github.com/synthe-se/audiopi/issues/1) for the API on its way).
+- **Stack**: Kotlin, Jetpack Compose, Material 3 Expressive, minSdk 29, targetSdk 37;
+  airsend's Rust engine behind BoltFFI's JNI bindings (`Sender(host, port, name, volumeDb,
+  latencyMs)`, `push(ShortArray)`).
+
+```bash
+make onde           # the engine for the four Android ABIs, then the APK
+make onde-install   # onto the phone adb sees
+```
+
 ## Build
 
 Everything runs through the `Makefile` in one Docker image (Buildroot's dependencies,
@@ -87,7 +121,9 @@ an `.example`.
 MIT (`LICENCE`), except `br2-external/board/audiopi/post-image.sh` and `genimage.cfg.in`,
 Buildroot's Raspberry Pi files (GPL-2.0-or-later).
 
-aird's protocol knowledge owes much to [shairport-sync](https://github.com/mikebrady/shairport-sync)
+The protocol knowledge owes much to [shairport-sync](https://github.com/mikebrady/shairport-sync)
 (the fp-setup replies in `airplay/fairplay.rs` are its constants; the SETUP flow, the packet
-formats and the realtime anchoring follow its code) and to
-[nqptp](https://github.com/mikebrady/nqptp) (the PTP follower and its wake-up sequence).
+formats and the realtime anchoring follow its code), to
+[nqptp](https://github.com/mikebrady/nqptp) (the PTP follower and its wake-up sequence), and to
+[OwnTone](https://github.com/owntone/owntone-server) (the sender's sequence, NTP timing and
+sync packets).

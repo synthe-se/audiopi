@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed icon (Android 13+): the mascot in one colour, the cabinet drawn as an outline. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="1.375"
+        android:scaleY="1.375"
+        android:translateX="21"
+        android:translateY="21">
+        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.2" android:strokeLineCap="round"
+            android:pathData="M9.6,25.4a8,8 0,0 0,0 11.2M38.4,25.4a8,8 0,0 1,0 11.2M5.8,22.2a12.5,12.5 0,0 0,0 17.6M42.2,22.2a12.5,12.5 0,0 1,0 17.6" />
+        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2"
+            android:pathData="M19,9h10a5,5 0,0 1,5 5v22a5,5 0,0 1,-5 5h-10a5,5 0,0 1,-5 -5v-22a5,5 0,0 1,5 -5z" />
+        <path android:strokeColor="#FFFFFFFF" android:strokeWidth="1.7" android:strokeLineCap="round"
+            android:pathData="M17.3,18.4a2.3,2.3 0,0 1,4.4 0M26.3,18.4a2.3,2.3 0,0 1,4.4 0M17.7,31a6.3,6.3 0,1 0,12.6 0a6.3,6.3 0,1 0,-12.6 0z" />
+        <path android:fillColor="#FFFFFFFF" android:pathData="M21.9,31a2.1,2.1 0,1 0,4.2 0a2.1,2.1 0,1 0,-4.2 0z" />
+    </group>
+</vector>

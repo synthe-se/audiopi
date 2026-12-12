@@ -1,0 +1,29 @@
+<resources>
+    <string name="tagline">Le son de ton téléphone, sur tes enceintes.</string>
+    <string name="idle_title">On joue où ?</string>
+    <string name="idle_body">Le téléphone se tait et l’enceinte prend le relais, avec un léger décalage.</string>
+    <string name="capture_note">Android va demander de « partager l’écran » : c’est ainsi qu’il laisse une app entendre les autres. Onde ne prend que le son.</string>
+    <string name="connecting">Connexion à %1$s…</string>
+    <string name="playing_on">Joue sur</string>
+    <string name="failed">Connexion impossible : %1$s</string>
+    <string name="stop">Arrêter</string>
+    <string name="retry">Réessayer</string>
+    <string name="volume">Volume</string>
+    <string name="speakers">Enceintes</string>
+    <string name="looking">Recherche d’enceintes AirPlay…</string>
+    <string name="streaming_channel">Diffusion</string>
+    <string name="notification_text">Joue sur %1$s</string>
+    <string name="denied_audio">Onde a besoin de l’autorisation audio pour entendre ce que joue ton téléphone.</string>
+    <string name="switch_failed">Impossible de passer sur %1$s (%2$s) : on reste sur l’enceinte précédente.</string>
+    <string name="latency">Décalage</string>
+    <string name="latency_hint">Le retard de l’enceinte sur le téléphone. Court pour les vidéos, long pour un Wi-Fi chargé. Les enceintes Apple prennent toujours 2 s.</string>
+    <string name="settings">Réglages</string>
+    <string name="got_it">Compris</string>
+    <string name="switch_to">Passer sur</string>
+    <string name="kind_audiopi">Enceinte audiopi</string>
+    <string name="kind_mac">Mac</string>
+    <string name="kind_appletv">Apple TV</string>
+    <string name="kind_homepod">HomePod</string>
+    <string name="kind_airplay">Enceinte AirPlay</string>
+    <string name="about">Onde diffuse avec airsend, un émetteur AirPlay 2 en Rust.</string>
+</resources>

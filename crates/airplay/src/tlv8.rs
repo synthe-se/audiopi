@@ -1,6 +1,7 @@
 //! TLV8, the pairing messages' encoding: type, length (≤ 255), value. A longer value is
 //! split into consecutive items of the same type.
 
+pub const METHOD: u8 = 0x00;
 pub const SALT: u8 = 0x02;
 pub const PUBLIC_KEY: u8 = 0x03;
 pub const PROOF: u8 = 0x04;
@@ -15,6 +16,7 @@ pub const FLAG_TRANSIENT: u8 = 0x10;
 pub struct Items(Vec<(u8, Vec<u8>)>);
 
 impl Items {
+    #[must_use]
     pub fn decode(mut data: &[u8]) -> Self {
         let mut items: Vec<(u8, Vec<u8>)> = Vec::new();
         let mut continues = None;
@@ -31,15 +33,18 @@ impl Items {
         Self(items)
     }
 
+    #[must_use]
     pub fn get(&self, t: u8) -> Option<&[u8]> {
         self.0.iter().find(|(it, _)| *it == t).map(|(_, v)| v.as_slice())
     }
 
+    #[must_use]
     pub fn byte(&self, t: u8) -> Option<u8> {
         self.get(t)?.first().copied()
     }
 }
 
+#[must_use]
 pub fn encode(items: &[(u8, &[u8])]) -> Vec<u8> {
     let mut out = Vec::with_capacity(items.iter().map(|(_, v)| v.len() + 2).sum());
     for &(t, v) in items {

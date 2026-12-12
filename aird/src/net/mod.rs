@@ -1,6 +1,7 @@
 //! Network services that are not AirPlay's own: discovery and clock following.
 
 pub mod mdns;
+pub mod ntp;
 pub mod ptp;
 
 use std::io;

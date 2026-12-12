@@ -6,9 +6,18 @@
 device/authorized_keys
 
 # Rust
+/target/
 target/
 
 # macOS
 .DS_Store
 # Wi-Fi credentials, baked into the image (device/wpa_supplicant.conf.example is the template)
 device/wpa_supplicant.conf
+
+# Generated: BoltFFI's bindings and native libraries; Gradle's build and local config
+/crates/airsend-ffi/dist/
+/onde/.gradle/
+/onde/app/build/
+/onde/build/
+/onde/local.properties
+/onde/.kotlin/

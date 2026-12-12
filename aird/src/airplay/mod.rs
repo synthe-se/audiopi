@@ -1,12 +1,7 @@
 //! The AirPlay 2 receiver: what it advertises, and the control connections it serves.
 
-mod bplist;
 mod fairplay;
-mod pairing;
-mod rtsp;
-mod secure;
 mod session;
-mod tlv8;
 
 use crate::identity::{Identity, hex};
 use crate::log::info;

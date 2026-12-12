@@ -4,7 +4,17 @@
 
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
+use sha2::Sha512;
 use std::io::{self, Read, Write};
+
+/// HKDF-SHA512 of `secret` → a 32-byte key.
+#[must_use]
+pub fn derive(secret: &[u8], salt: &str, info: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    // 32 bytes is far below HKDF-SHA512's 255 × 64 limit.
+    let _ = hkdf::Hkdf::<Sha512>::new(Some(salt.as_bytes()), secret).expand(info.as_bytes(), &mut out);
+    out
+}
 
 const MAX_BLOCK: usize = 1024;
 const TAG_LEN: usize = 16;
@@ -15,6 +25,7 @@ pub struct Cipher {
 }
 
 impl Cipher {
+    #[must_use]
     pub fn new(key: &[u8; 32]) -> Self {
         Self { aead: ChaCha20Poly1305::new(&Key::from(*key)), counter: 0 }
     }
@@ -45,6 +56,11 @@ impl Cipher {
     }
 
     /// Reads and opens one block from `r`; `Ok(None)` on a clean end of stream.
+    ///
+    /// # Errors
+    ///
+    /// `r`'s errors; `InvalidData` for a block over 1024 bytes or one that does not
+    /// authenticate.
     pub fn open_block(&mut self, r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
         let mut len = [0u8; 2];
         match r.read_exact(&mut len) {
@@ -77,13 +93,35 @@ pub struct Channel {
 impl Channel {
     /// The receiver's (accessory's) side: it reads what the sender wrote with the "Write"
     /// key and writes with the "Read" one.
+    #[must_use]
     pub fn accessory(secret: &[u8], salt: &str, read_info: &str, write_info: &str) -> Self {
         Self {
-            read: Cipher::new(&super::pairing::derive(secret, salt, write_info)),
-            write: Cipher::new(&super::pairing::derive(secret, salt, read_info)),
+            read: Cipher::new(&derive(secret, salt, write_info)),
+            write: Cipher::new(&derive(secret, salt, read_info)),
         }
     }
 
+    /// The sender's (controller's) side: the same two keys, the other way round.
+    #[must_use]
+    pub fn controller(secret: &[u8], salt: &str, read_info: &str, write_info: &str) -> Self {
+        Self {
+            read: Cipher::new(&derive(secret, salt, read_info)),
+            write: Cipher::new(&derive(secret, salt, write_info)),
+        }
+    }
+
+    /// The control connection's channel, as either side.
+    #[must_use]
+    pub fn control(secret: &[u8], accessory: bool) -> Self {
+        let make = if accessory { Self::accessory } else { Self::controller };
+        make(secret, "Control-Salt", "Control-Read-Encryption-Key", "Control-Write-Encryption-Key")
+    }
+
+    /// Seals `plain` and writes it to `w`.
+    ///
+    /// # Errors
+    ///
+    /// `w`'s.
     pub fn send(&mut self, w: &mut impl Write, plain: &[u8]) -> io::Result<()> {
         w.write_all(&self.write.seal(plain))
     }
@@ -104,6 +142,16 @@ mod tests {
             got.extend(block);
         }
         assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn controller_and_accessory_talk() {
+        let secret = [5u8; 64];
+        let (mut acc, mut ctl) = (Channel::control(&secret, true), Channel::control(&secret, false));
+        let wire = ctl.write.seal(b"SETUP");
+        assert_eq!(acc.read.open_block(&mut wire.as_slice()).expect("opens").as_deref(), Some(&b"SETUP"[..]));
+        let wire = acc.write.seal(b"200");
+        assert_eq!(ctl.read.open_block(&mut wire.as_slice()).expect("opens").as_deref(), Some(&b"200"[..]));
     }
 
     #[test]
