@@ -5,7 +5,7 @@ use crate::audio::player::{self, Anchor, Player, Stream};
 use crate::log::{debug, info};
 use airplay::bplist::Value;
 use airplay::dict;
-use airplay::rtsp::{Connection, Request, Response};
+use airplay::rtsp::{Connection, Headed, Request, Response};
 use airplay::secure::Channel;
 use airplay::srp::{PairSetup, SessionKey, Step};
 use std::io::{self, Read};

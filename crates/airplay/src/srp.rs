@@ -44,15 +44,6 @@ fn pad(n: &BigUint) -> Vec<u8> {
     out
 }
 
-fn random<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    // The kernel's RNG failing is not something to carry on from.
-    if let Err(e) = getrandom::fill(&mut b) {
-        panic!("getrandom: {e}");
-    }
-    b
-}
-
 /// The group, and what both sides derive from it and the setup code.
 struct Group {
     n: BigUint,
@@ -99,9 +90,9 @@ struct Srp {
 impl Srp {
     fn new() -> Option<Self> {
         let group = Group::new()?;
-        let salt = random::<16>();
+        let salt = crate::random::<16>();
         let v = group.g.modpow(&Group::x(&salt), &group.n);
-        let b = BigUint::from_bytes_be(&random::<32>());
+        let b = BigUint::from_bytes_be(&crate::random::<32>());
         let b_pub = (&group.k * &v + group.g.modpow(&b, &group.n)) % &group.n;
         Some(Self { group, salt, v, b, b_pub })
     }
@@ -209,7 +200,7 @@ impl PairClient {
         if (&b_pub % n) == BigUint::ZERO {
             return Err("B ≡ 0");
         }
-        let a = BigUint::from_bytes_be(&random::<32>());
+        let a = BigUint::from_bytes_be(&crate::random::<32>());
         let a_pub = g.modpow(&a, n);
         let u = Group::u(&a_pub, &b_pub);
         let x = Group::x(salt);

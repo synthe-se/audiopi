@@ -8,7 +8,7 @@
 
 use crate::clock::now_ns;
 use crate::log::{debug, info};
-use crate::sync::lock;
+use airplay::sync::lock;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};

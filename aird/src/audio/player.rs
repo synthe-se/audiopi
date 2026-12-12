@@ -17,7 +17,7 @@
 use crate::clock::now_ns;
 use crate::log::{debug, info};
 use crate::net::ptp::Ptp;
-use crate::sync::{lock, wait, wait_timeout};
+use airplay::sync::{lock, wait, wait_timeout};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use std::collections::VecDeque;

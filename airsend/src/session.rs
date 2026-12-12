@@ -14,15 +14,17 @@ use crate::alac;
 use crate::ntp;
 use airplay::bplist::Value;
 use airplay::dict;
-use airplay::rtsp::{Body, Client, Reply};
+use airplay::random;
+use airplay::rtsp::{Body, Client, Headed, Reply};
 use airplay::secure::Channel;
 use airplay::srp::{PairClient, SessionKey};
+use airplay::sync::lock;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The stream's sample rate (AirPlay's realtime ALAC is 44.1 kHz).
@@ -60,14 +62,6 @@ pub struct Options {
     pub latency: u32,
 }
 
-fn random<const N: usize>() -> [u8; N] {
-    let mut b = [0u8; N];
-    if let Err(e) = getrandom::fill(&mut b) {
-        panic!("getrandom: {e}");
-    }
-    b
-}
-
 /// Upper-case hex of `bytes`, `sep` between them.
 fn hex(bytes: &[u8], sep: &str) -> String {
     use std::fmt::Write as _;
@@ -91,10 +85,6 @@ fn check(what: &str, reply: Reply) -> io::Result<Reply> {
     } else {
         Err(io::Error::other(format!("{what}: {} {}", reply.status, reply.text())))
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The receiver's ports for the stream.
@@ -211,10 +201,7 @@ impl Session {
             if self.pending.len() < packet {
                 return Ok(());
             }
-            let full = std::mem::take(&mut self.pending);
-            self.stream.send(&full)?;
-            self.pending = full;
-            self.pending.clear();
+            self.send_pending()?;
         }
         let mut chunks = rest.chunks_exact(packet);
         for chunk in &mut chunks {
@@ -222,6 +209,15 @@ impl Session {
         }
         self.pending.extend_from_slice(chunks.remainder());
         Ok(())
+    }
+
+    /// Sends the pending packet (full by now), keeping its buffer for the next one.
+    fn send_pending(&mut self) -> io::Result<()> {
+        let full = std::mem::take(&mut self.pending);
+        let sent = self.stream.send(&full);
+        self.pending = full;
+        self.pending.clear();
+        sent
     }
 
     /// A capture delivers nothing while nothing plays: the timeline must not fall behind
@@ -237,10 +233,7 @@ impl Session {
         if !self.pending.is_empty() {
             let pad = packet - self.pending.len();
             self.pending.resize(packet, 0);
-            let full = std::mem::take(&mut self.pending);
-            self.stream.send(&full)?;
-            self.pending = full;
-            self.pending.clear();
+            self.send_pending()?;
             frames = frames.saturating_sub(pad / 2);
         }
         let silence = vec![0i16; packet];

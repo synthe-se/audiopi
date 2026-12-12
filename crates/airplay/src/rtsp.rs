@@ -111,25 +111,43 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-impl Request {
-    #[must_use]
-    pub fn header(&self, name: &str) -> Option<&str> {
-        find(&self.headers, name)
-    }
+/// What a request and a reply both are: headers and a body.
+pub trait Headed {
+    /// The headers as read, in order.
+    fn raw_headers(&self) -> &[(String, String)];
+    fn body(&self) -> &[u8];
 
-    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    /// A header's value, its name in any case.
+    #[must_use]
+    fn header(&self, name: &str) -> Option<&str> {
+        find(self.raw_headers(), name)
     }
 
     /// The body as a binary plist, if it is one.
     #[must_use]
-    pub fn plist(&self) -> Option<Value> {
-        bplist::parse(&self.body).ok()
+    fn plist(&self) -> Option<Value> {
+        bplist::parse(self.body()).ok()
     }
 
     #[must_use]
-    pub fn text(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.body)
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.body())
+    }
+}
+
+impl Headed for Request {
+    fn raw_headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    fn body(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+impl Request {
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
 
@@ -235,21 +253,13 @@ pub struct Reply {
     pub body: Vec<u8>,
 }
 
-impl Reply {
-    #[must_use]
-    pub fn header(&self, name: &str) -> Option<&str> {
-        find(&self.headers, name)
+impl Headed for Reply {
+    fn raw_headers(&self) -> &[(String, String)] {
+        &self.headers
     }
 
-    /// The body as a binary plist, if it is one.
-    #[must_use]
-    pub fn plist(&self) -> Option<Value> {
-        bplist::parse(&self.body).ok()
-    }
-
-    #[must_use]
-    pub fn text(&self) -> std::borrow::Cow<'_, str> {
-        String::from_utf8_lossy(&self.body)
+    fn body(&self) -> &[u8] {
+        &self.body
     }
 }
 

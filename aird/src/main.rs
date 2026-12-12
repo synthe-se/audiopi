@@ -18,7 +18,6 @@ mod clock;
 mod identity;
 mod log;
 mod net;
-mod sync;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
