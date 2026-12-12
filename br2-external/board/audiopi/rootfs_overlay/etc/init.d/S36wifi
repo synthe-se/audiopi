@@ -1,27 +1,56 @@
 #!/bin/sh
-# Wi-Fi on wlan0 when /etc/wpa_supplicant.conf exists: WPA, then DHCP in the background
-# (aird waits for the address).
+# Wi-Fi on wlan0 when /etc/wpa_supplicant.conf exists: WPA, then DHCP (aird waits for the
+# address). The dongle's driver loads during mdev's coldplug, which takes about half a
+# minute on a Pi 1: wlan0 is awaited in the background, without holding the boot.
+# Steps go to syslog and to /root/boot.log (on the card: it survives a reboot).
 
 CONF=/etc/wpa_supplicant.conf
 IFACE=wlan0
+WAIT=120
+LOG=/root/boot.log
 
-start() {
-	[ -r "$CONF" ] || exit 0
-	printf 'Starting Wi-Fi: '
-	# The dongle's driver comes from mdev's coldplug: give it a few seconds.
+log() {
+	logger -t wifi "$1"
+	echo "$(cut -d' ' -f1 /proc/uptime)s wifi: $1" >>"$LOG"
+}
+
+up() {
 	n=0
-	while [ ! -d /sys/class/net/$IFACE ] && [ $n -lt 10 ]; do
+	while [ ! -d /sys/class/net/$IFACE ]; do
+		if [ $n -ge $WAIT ]; then
+			log "no $IFACE after ${WAIT}s"
+			return 1
+		fi
 		sleep 1
 		n=$((n + 1))
 	done
-	if [ ! -d /sys/class/net/$IFACE ]; then
-		echo "no $IFACE"
-		exit 0
-	fi
+	log "$IFACE after ${n}s of waiting"
 	ip link set $IFACE up
-	wpa_supplicant -B -i $IFACE -c "$CONF" -P /var/run/wpa_supplicant.pid &&
-		udhcpc -b -S -i $IFACE -x hostname:"$(hostname)" -p /var/run/udhcpc.$IFACE.pid &&
-		echo OK || echo FAIL
+	# Power saving: a lower draw for a dongle fed through the Amp2's 5 V.
+	iw dev $IFACE set power_save on 2>/dev/null
+	if ! wpa_supplicant -B -i $IFACE -c "$CONF" -P /var/run/wpa_supplicant.pid; then
+		log "wpa_supplicant failed"
+		return 1
+	fi
+	udhcpc -b -S -i $IFACE -x hostname:"$(hostname)" -p /var/run/udhcpc.$IFACE.pid
+	n=0
+	while [ $n -lt 60 ]; do
+		ip=$(ip -4 addr show $IFACE | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
+		if [ -n "$ip" ]; then
+			log "$IFACE up, $ip"
+			return 0
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+	log "no address on $IFACE after 60s (DHCP keeps trying)"
+}
+
+start() {
+	[ -r "$CONF" ] || exit 0
+	echo "--- boot $(date)" >>"$LOG"
+	echo "Starting Wi-Fi: waiting for $IFACE in the background"
+	up </dev/null >/dev/null 2>&1 &
 }
 
 stop() {
