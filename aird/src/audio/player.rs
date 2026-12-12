@@ -469,11 +469,16 @@ impl<'a> Output<'a> {
             if st.stop {
                 return None;
             }
-            let ready = st.playing && st.anchor.is_some() && !st.frames.is_empty();
-            if !ready {
+            if !st.playing || st.anchor.is_none() {
                 if self.playing.take().is_some() {
                     self.silence(); // paused or flushed: stop the sound now
                 }
+                st = wait(&inner.cv, st);
+                continue;
+            }
+            // Nothing queued is not a pause: with a short latency the sound card's buffer
+            // holds everything sent so far, and the next packet is on its way.
+            if st.frames.is_empty() {
                 st = wait(&inner.cv, st);
                 continue;
             }
