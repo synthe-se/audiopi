@@ -1,0 +1,93 @@
+# audiopi
+
+An AirPlay 2 speaker from a Raspberry Pi 1 Model B and a HiFiBerry Amp2: a Buildroot
+system around **aird**, a from-scratch AirPlay 2 receiver in Rust.
+
+## Hardware
+
+| Part | Detail |
+|------|--------|
+| Board | Raspberry Pi 1 Model B rev 2 (BCM2835, ARM1176JZF-S @ 700 MHz, 512 MB), 26-pin P1 |
+| DAC + amp | HiFiBerry Amp2 1.0 (TAS5756M, 2 × 30 W class D), driven as a DAC+ |
+| Power | 12–18 V into the Amp2 (12 V 5 A here); the Amp2 feeds the Pi's 5 V. No micro-USB. |
+| Wi-Fi | Netgear A6150 (Realtek RTL8812BU, `rtw88_8822bu`), optional |
+
+The Amp2 is a 40-pin HAT; this Pi has 26 pins, and its I2S lines (GPIO 28–31) are on the
+8-hole header next to P1 (silkscreen **P6** on this board, P5 in the documentation), where a
+2×4 header was soldered. Ten jumpers:
+
+| Amp2 pin | Signal | Pi |
+|----------|--------|----|
+| 1 | 3.3 V | P1-1 |
+| 2 | 5 V | P1-2 |
+| 3 | SDA | P1-3 |
+| 5 | SCL | P1-5 |
+| 6 | GND | P1-6 |
+| 7 | MUTE (GPIO4) | P1-7 |
+| 12 | BCLK | P6-3 (GPIO28) |
+| 35 | LRCLK | P6-4 (GPIO29) |
+| 40 | DATA | P6-6 (GPIO31) |
+| 39 | GND | P6-7 |
+
+Checks: `i2cdetect -y 1` shows `UU` at 0x4d; during playback `i2cget -f -y 1 0x4d 0x76`
+reads `0x85` (running). `0x81` with `0x5b` (detected rate) at 0 means no I2S clocks; with
+`0x5b` at `0x30` but still `0x81`, BCLK is missing (a loose jumper on Amp2 pin 12 did that).
+
+## aird
+
+One static binary (~900 KB, no C library linked in) in `aird/`:
+
+| Module | Does |
+|--------|------|
+| `net::mdns` | mDNS responder: `_airplay._tcp`, `_raop._tcp`, `<name>.local` |
+| `airplay::rtsp`, `session` | the RTSP control connection and its requests |
+| `airplay::pairing`, `secure` | transient pair-setup (SRP-6a, 3072-bit, SHA-512), the ChaCha20-Poly1305 channel |
+| `airplay::fairplay` | the constant fp-setup replies (as shairport-sync) |
+| `airplay::bplist`, `tlv8` | binary plists, TLV8 |
+| `net::ptp` | PTP follower (ports 319/320) for the sender's clock, as nqptp |
+| `audio::decoder` | AAC-LC and ALAC (symphonia) |
+| `audio::player` | buffered (type 103, TCP) and realtime (type 96, UDP) streams, played on the PTP clock with per-sample drift trimming |
+| `audio::alsa` | ALSA playback straight on the kernel's ioctls, no libasound |
+
+```bash
+aird [run] [--name NAME] [--iface IFACE] [--key PATH] [--card N] [-v]
+aird tone [HZ] [SECONDS]          # a sine through the DAC
+```
+
+Rust edition 2024, clippy `pedantic` + `nursery` denied, no `unwrap`, every `unsafe`
+documented. `make check` runs fmt, clippy (host and Pi) and the tests.
+
+Volume: the DAC's `Digital` control sets the ceiling (85 %, −15.5 dB, restored at boot by
+`S30audio`); the sender's volume applies on top, −30…0 dB.
+
+## Build
+
+Everything runs through the `Makefile` in one Docker image (Buildroot's dependencies,
+rustup with `arm-unknown-linux-musleabihf`), natively on arm64.
+
+```bash
+make image          # aird + Buildroot 2026.11 -> build_output/sdcard.img
+make flash DISK=disk4
+make deploy         # a new aird onto the running Pi, restarted
+make check          # aird: fmt, clippy, tests
+make connect        # ssh root@audiopi.local
+make log            # follow /var/log/aird.log
+```
+
+The system: Buildroot's musl toolchain (GCC 16), the Raspberry Pi kernel rpi-7.3.y with
+the audio path built in, BusyBox init and mdev, OpenSSH (root, key only), ALSA utils,
+i2c-tools, and for Wi-Fi rtw88's firmware, wireless-regdb, wpa_supplicant and iw.
+
+Personal files, out of git: `device/authorized_keys` (root's SSH keys) and
+`device/wpa_supplicant.conf` (Wi-Fi; `S36wifi` starts it on `wlan0` when present). Both have
+an `.example`.
+
+## Credits and licence
+
+MIT (`LICENCE`), except `br2-external/board/audiopi/post-image.sh` and `genimage.cfg.in`,
+Buildroot's Raspberry Pi files (GPL-2.0-or-later).
+
+aird's protocol knowledge owes much to [shairport-sync](https://github.com/mikebrady/shairport-sync)
+(the fp-setup replies in `airplay/fairplay.rs` are its constants; the SETUP flow, the packet
+formats and the realtime anchoring follow its code) and to
+[nqptp](https://github.com/mikebrady/nqptp) (the PTP follower and its wake-up sequence).
