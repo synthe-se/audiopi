@@ -21,9 +21,11 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import android.util.Log
 import se.synthe.onde.airsend.Sender
@@ -44,6 +46,7 @@ class CaptureService : Service() {
     private var session: MediaSession? = null
     private var worker: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var running = false
@@ -87,6 +90,11 @@ class CaptureService : Service() {
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "onde:capture")
             .apply { acquire() }
+        // Wi-Fi out of power saving while it streams: a packet held back for the radio's
+        // next wake-up is a hole in the sound at 0.3 s of latency.
+        wifiLock = applicationContext.getSystemService(WifiManager::class.java)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "onde:stream")
+            .apply { acquire() }
         running = true
         target = receiver
         worker = Thread({ stream(mp) }, "airsend").apply { start() }
@@ -95,6 +103,8 @@ class CaptureService : Service() {
 
     @SuppressLint("MissingPermission") // RECORD_AUDIO is granted before the service starts
     private fun stream(mp: MediaProjection) {
+        // The capture's thread, at the priority of the audio it carries.
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         val capture = AudioPlaybackCaptureConfiguration.Builder(mp)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
@@ -194,6 +204,7 @@ class CaptureService : Service() {
         Streaming.onVolume = null
         LocalOutput.restore(this)
         wakeLock?.takeIf { it.isHeld }?.release()
+        wifiLock?.takeIf { it.isHeld }?.release()
         if (Streaming.status.value !is Status.Failed) Streaming.set(Status.Idle)
         super.onDestroy()
     }

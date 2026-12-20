@@ -5,7 +5,10 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.net.Inet4Address
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,7 +27,10 @@ class Discovery(context: Context) {
     val receivers: StateFlow<List<Receiver>> = _receivers.asStateFlow()
 
     private val listener = object : NsdManager.DiscoveryListener {
-        override fun onServiceFound(info: NsdServiceInfo) = resolve(info)
+        override fun onServiceFound(info: NsdServiceInfo) {
+            seen.add(info.serviceName)
+            resolve(info)
+        }
         override fun onServiceLost(info: NsdServiceInfo) =
             _receivers.update { list -> list.filterNot { it.name == info.serviceName } }
         override fun onDiscoveryStarted(serviceType: String) {}
@@ -33,12 +39,35 @@ class Discovery(context: Context) {
         override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
     }
 
+    private val main = Handler(Looper.getMainLooper())
+    private var started = false
+
+    /** The services this discovery has announced. */
+    private val seen: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /**
+     * What the discovery before this one found stays listed, but may be gone, and a new
+     * discovery only tells what is there: what it has not announced after a while goes.
+     */
+    private val prune = Runnable {
+        if (started) _receivers.update { list -> list.filter { it.name in seen } }
+    }
+
     fun start() {
+        if (started) return
+        started = true
+        seen.clear()
         lock.acquire()
-        nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener)
+        // The listener of a discovery that has not finished stopping is refused.
+        runCatching { nsd.discoverServices(SERVICE, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onSuccess { main.postDelayed(prune, PRUNE_AFTER_MS) }
+            .onFailure { started = false }
     }
 
     fun stop() {
+        if (!started) return
+        started = false
+        main.removeCallbacks(prune)
         runCatching { nsd.stopServiceDiscovery(listener) }
         lock.release()
     }
@@ -85,5 +114,6 @@ class Discovery(context: Context) {
 
     companion object {
         const val SERVICE = "_airplay._tcp"
+        private const val PRUNE_AFTER_MS = 5_000L
     }
 }
