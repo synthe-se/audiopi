@@ -1,0 +1,23 @@
+# What `make check` runs, without the builder image: formatting, clippy for the host and
+# for the Pi, the tests.
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust 1.100.1, as docker/Dockerfile.builder
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt \
+            --target arm-unknown-linux-musleabihf
+          rustup default 1.100.1
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets --target arm-unknown-linux-musleabihf
+      - run: cargo test --locked --workspace

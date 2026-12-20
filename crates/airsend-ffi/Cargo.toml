@@ -9,6 +9,8 @@ publish.workspace = true
 
 [lib]
 name = "airsend"
+# The library carries the name of the crate it wraps: rustdoc cannot tell the two apart.
+doctest = false
 crate-type = ["cdylib", "staticlib", "lib"]
 
 [dependencies]
