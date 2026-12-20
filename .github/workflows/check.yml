@@ -1,23 +1,77 @@
 # What `make check` runs, without the builder image: formatting, clippy for the host and
-# for the Pi, the tests.
+# for the Pi, the tests. One job each, side by side, their builds cached; only when the Rust
+# workspace changes.
 name: check
 
 on:
   push:
     branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "aird/**"
+      - "airsend/**"
+      - "crates/**"
+      - ".github/workflows/check.yml"
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "aird/**"
+      - "airsend/**"
+      - "crates/**"
+      - ".github/workflows/check.yml"
+
+  # By hand, from the Actions tab or `gh workflow run check`
+  workflow_dispatch:
+
+# A newer push to the same branch makes the run before it pointless.
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # As docker/Dockerfile.builder
+  RUST_VERSION: "1.100.1"
+  PI_TARGET: arm-unknown-linux-musleabihf
+  # Nothing is rebuilt in place on a runner: incremental data only weighs on the cache.
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
-  rust:
+  fmt:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust 1.100.1, as docker/Dockerfile.builder
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal --component clippy,rustfmt \
-            --target arm-unknown-linux-musleabihf
-          rustup default 1.100.1
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets
-      - run: cargo clippy --locked --workspace --all-targets --target arm-unknown-linux-musleabihf
-      - run: cargo test --locked --workspace
+
+  rust:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: clippy (host)
+            run: cargo clippy --locked --workspace --all-targets
+          - name: clippy (Pi)
+            run: cargo clippy --locked --workspace --all-targets --target "$PI_TARGET"
+          - name: test
+            run: cargo test --locked --workspace
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target "$PI_TARGET"
+          rustup default "$RUST_VERSION"
+      # The dependencies' builds, one cache per job; written from main only, read everywhere.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: ${{ matrix.run }}
