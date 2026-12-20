@@ -34,7 +34,7 @@ fn main() -> ExitCode {
             "--name" => value().map(|v| opts.name = v),
             "--latency" => value()
                 .and_then(|v| v.parse::<u32>().map_err(|_| "bad --latency".into()))
-                .map(|ms| opts.latency = ms * RATE / 1000),
+                .map(|ms| opts.latency = ms.saturating_mul(RATE) / 1000),
             "-v" | "--verbose" => {
                 verbose = true;
                 Ok(())

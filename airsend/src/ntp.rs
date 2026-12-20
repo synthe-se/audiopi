@@ -4,6 +4,7 @@
 use std::io;
 use std::net::UdpSocket;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Seconds from the NTP era (1900) to the Unix epoch.
@@ -26,15 +27,21 @@ pub fn ntp64(t: Duration) -> u64 {
     secs | frac
 }
 
-/// Answers the receiver's timing requests on `sock`, forever.
+/// Answers the receiver's timing requests on `sock`, until `stop` is set.
 ///
 /// # Errors
 ///
 /// The socket's.
-pub fn serve(sock: &UdpSocket) -> io::Result<()> {
+pub fn serve(sock: &UdpSocket, stop: &AtomicBool) -> io::Result<()> {
+    // Wakes up to notice the stop.
+    sock.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut req = [0u8; 128];
-    loop {
-        let (n, peer) = sock.recv_from(&mut req)?;
+    while !stop.load(Ordering::Relaxed) {
+        let (n, peer) = match sock.recv_from(&mut req) {
+            Ok(x) => x,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+            Err(e) => return Err(e),
+        };
         let received = ntp64(now());
         if n != 32 || req[0] != 0x80 || req[1] != 0xd2 {
             continue;
@@ -48,6 +55,7 @@ pub fn serve(sock: &UdpSocket) -> io::Result<()> {
         res[24..32].copy_from_slice(&ntp64(now()).to_be_bytes());
         sock.send_to(&res, peer)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -64,7 +72,9 @@ mod tests {
     fn answers_timing_requests() {
         let server = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let addr = server.local_addr().expect("addr");
-        std::thread::spawn(move || serve(&server));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopped = std::sync::Arc::clone(&stop);
+        let serving = std::thread::spawn(move || serve(&server, &stopped));
         let client = UdpSocket::bind("127.0.0.1:0").expect("bind");
         let mut req = [0u8; 32];
         req[..3].copy_from_slice(&[0x80, 0xd2, 7]);
@@ -79,5 +89,7 @@ mod tests {
             u64::from_be_bytes(res[24..32].try_into().unwrap_or_default())
                 >= ntp64(Duration::from_secs(1_700_000_000))
         );
+        stop.store(true, Ordering::Relaxed);
+        assert!(serving.join().expect("the responder's thread").is_ok(), "it ends with the session");
     }
 }

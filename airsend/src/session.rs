@@ -4,6 +4,9 @@
 //! NTP) → `RECORD` → `SETUP` (realtime stream, ALAC) → volume → packets over UDP, a sync
 //! packet every second, `/feedback` every two → `TEARDOWN`.
 //!
+//! The receiver is given up for gone when it lets a request wait [`REPLY_TIMEOUT`]: audio
+//! goes over UDP, which would not notice; [`Session::push`] fails from then on.
+//!
 //! Audio is pushed in ([`Session::push`]), at whatever pace and in whatever chunks it comes:
 //! a capture delivers bursts, a file reader paces itself. The packet sent now is to be heard
 //! `latency` frames later; sync packets tell the receiver so on an idealised timeline, the
@@ -22,7 +25,7 @@ use airplay::sync::lock;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use std::io::{self, Read};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,7 +39,13 @@ pub const MIN_LATENCY: u32 = 11_025;
 const SYNC_EVERY: u64 = RATE as u64;
 /// How far (frames) the pushed audio may fall behind the wall clock before silence fills in.
 const MAX_GAP: u64 = RATE as u64 / 10;
+/// Past this (frames), the timeline starts anew instead: a process held up for an hour
+/// must not send an hour of silence in one burst.
+const MAX_FILL: u64 = RATE as u64 * 2;
 const FEEDBACK_EVERY: Duration = Duration::from_secs(2);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A receiver that lets a request wait this long is gone.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How fast the idealised timeline follows the wall clock, per packet (~10 s time constant).
 const FOLLOW: f64 = 1.0 / 1250.0;
 /// The most it moves per packet: 1 ms a second. A clock drifts by hundredths of that, while
@@ -108,7 +117,12 @@ pub struct Session {
     /// Frames pushed but not yet a full packet
     pending: Vec<i16>,
     pub receiver: ReceiverInfo,
+    /// Ends the session's threads (clock, feedback, events)
     stop: Arc<AtomicBool>,
+    /// Set once the receiver has let a request wait too long, or its connection broke
+    gone: Arc<AtomicBool>,
+    /// The event connection, shut down with the session
+    events: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl Session {
@@ -118,8 +132,10 @@ impl Session {
     ///
     /// Network errors, and any refusal from the receiver (with its status).
     pub fn open(addr: SocketAddr, opts: &Options) -> io::Result<Self> {
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
         tcp.set_nodelay(true)?;
+        tcp.set_read_timeout(Some(REPLY_TIMEOUT))?;
+        tcp.set_write_timeout(Some(REPLY_TIMEOUT))?;
         let local_ip = tcp.local_addr()?.ip();
         let instance = hex(&random::<8>(), "");
         let remote = u32::from_be_bytes(random::<4>()).to_string();
@@ -147,11 +163,15 @@ impl Session {
         // Our clock, for the receiver to follow
         let timing = UdpSocket::bind((local_ip, 0))?;
         let timing_port = timing.local_addr()?.port();
-        std::thread::Builder::new().name("ntp".into()).spawn(move || ntp::serve(&timing))?;
+        // From here on, whatever fails stops the threads started so far.
+        let stop = Stop(Arc::new(AtomicBool::new(false)));
+        let clock_stop = Arc::clone(&stop.0);
+        std::thread::Builder::new().name("ntp".into()).spawn(move || ntp::serve(&timing, &clock_stop))?;
 
         let uri = format!("rtsp://{}/{}", addr.ip(), u64::from_be_bytes(random::<8>()));
+        let events = Arc::new(Mutex::new(None));
         if let Some(port) = setup_session(&mut rtsp, &uri, &opts.name, timing_port)? {
-            events(addr.ip(), port);
+            follow_events(SocketAddr::new(addr.ip(), port), Arc::clone(&events), Arc::clone(&stop.0));
         }
         let (first_seq, first_rtp) = (u16::from_be_bytes(random::<2>()), u32::from_be_bytes(random::<4>()));
         let rtp_info = format!("seq={first_seq};rtptime={first_rtp}");
@@ -165,8 +185,8 @@ impl Session {
         set_volume(&mut rtsp, &uri, opts.volume_db)?;
 
         let rtsp = Arc::new(Mutex::new(rtsp));
-        let stop = Arc::new(AtomicBool::new(false));
-        feedback(Arc::clone(&rtsp), Arc::clone(&stop))?;
+        let gone = Arc::new(AtomicBool::new(false));
+        feedback(Arc::clone(&rtsp), Arc::clone(&stop.0), Arc::clone(&gone))?;
         let stream = Stream {
             data: UdpSocket::bind((local_ip, 0))?,
             control,
@@ -179,9 +199,11 @@ impl Session {
             sent: 0,
             start: None,
             follow_ns: 0.0,
+            resync: false,
             latency,
         };
-        Ok(Self { rtsp, uri, stream, pending: Vec::with_capacity(alac::FRAMES * 2), receiver, stop })
+        let pending = Vec::with_capacity(alac::FRAMES * 2);
+        Ok(Self { rtsp, uri, stream, pending, receiver, stop: stop.disarm(), gone, events })
     }
 
     /// Sends interleaved stereo samples (44.1 kHz, 16-bit), any number of them: full
@@ -189,8 +211,11 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// The socket's.
+    /// The socket's; `ConnectionAborted` once the receiver has stopped answering.
     pub fn push(&mut self, samples: &[i16]) -> io::Result<()> {
+        if self.gone.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the receiver no longer answers"));
+        }
         let packet = alac::FRAMES * 2;
         self.fill_gap()?;
         let mut rest = samples;
@@ -222,10 +247,15 @@ impl Session {
 
     /// A capture delivers nothing while nothing plays: the timeline must not fall behind
     /// the wall clock meanwhile, or the receiver sees it jump when sound comes back. Past
-    /// `MAX_GAP`, silence fills the gap.
+    /// `MAX_GAP`, silence fills the gap; past `MAX_FILL`, the timeline starts anew.
     fn fill_gap(&mut self) -> io::Result<()> {
         let behind = self.stream.behind();
         if behind <= MAX_GAP {
+            return Ok(());
+        }
+        if behind > MAX_FILL {
+            self.pending.clear();
+            self.stream.rebase();
             return Ok(());
         }
         let packet = alac::FRAMES * 2;
@@ -256,7 +286,7 @@ impl Session {
     /// audio must not wait for it.
     #[must_use]
     pub fn volume(&self) -> Volume {
-        Volume { rtsp: Arc::clone(&self.rtsp), uri: self.uri.clone() }
+        Volume { rtsp: Arc::clone(&self.rtsp), uri: self.uri.clone(), gone: Arc::clone(&self.gone) }
     }
 
     /// Sends what is pending (padded), waits for what was sent to be heard, and tears down.
@@ -279,7 +309,33 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = lock(&self.rtsp).request("TEARDOWN", &self.uri, &[], &Body::None);
+        let events = lock(&self.events).take();
+        if let Some(events) = events {
+            let _ = events.shutdown(Shutdown::Both);
+        }
+        // A receiver that is gone would only make this wait.
+        if !self.gone.load(Ordering::Relaxed) {
+            let _ = lock(&self.rtsp).request("TEARDOWN", &self.uri, &[], &Body::None);
+        }
+    }
+}
+
+/// The flag that ends a session's threads, set if the session is given up before it is
+/// built.
+struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    /// The session is built: the flag is its own from now on.
+    fn disarm(self) -> Arc<AtomicBool> {
+        let flag = Arc::clone(&self.0);
+        std::mem::forget(self);
+        flag
+    }
+}
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -287,6 +343,7 @@ impl Drop for Session {
 pub struct Volume {
     rtsp: Arc<Mutex<Client>>,
     uri: String,
+    gone: Arc<AtomicBool>,
 }
 
 impl Volume {
@@ -296,17 +353,27 @@ impl Volume {
     ///
     /// The connection's, or the receiver's refusal.
     pub fn set(&self, db: f32) -> io::Result<()> {
-        set_volume(&mut lock(&self.rtsp), &self.uri, db)
+        if self.gone.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the receiver no longer answers"));
+        }
+        let reply = volume_request(&mut lock(&self.rtsp), &self.uri, db)
+            .inspect_err(|_| self.gone.store(true, Ordering::Relaxed))?;
+        check("SET_PARAMETER", reply).map(drop)
     }
 }
 
-fn set_volume(rtsp: &mut Client, uri: &str, db: f32) -> io::Result<()> {
+fn volume_request(rtsp: &mut Client, uri: &str, db: f32) -> io::Result<Reply> {
     let volume = format!("volume: {:.6}\r\n", db.clamp(-30.0, 0.0));
-    check("SET_PARAMETER", rtsp.request("SET_PARAMETER", uri, &[], &Body::Text(&volume))?).map(drop)
+    rtsp.request("SET_PARAMETER", uri, &[], &Body::Text(&volume))
 }
 
-/// `POST /feedback` every two seconds, the session's keep-alive, until `stop`.
-fn feedback(rtsp: Arc<Mutex<Client>>, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn set_volume(rtsp: &mut Client, uri: &str, db: f32) -> io::Result<()> {
+    check("SET_PARAMETER", volume_request(rtsp, uri, db)?).map(drop)
+}
+
+/// `POST /feedback` every two seconds, the session's keep-alive, until `stop`. One that
+/// gets no reply says the receiver is `gone`.
+fn feedback(rtsp: Arc<Mutex<Client>>, stop: Arc<AtomicBool>, gone: Arc<AtomicBool>) -> io::Result<()> {
     std::thread::Builder::new()
         .name("feedback".into())
         .spawn(move || {
@@ -315,7 +382,10 @@ fn feedback(rtsp: Arc<Mutex<Client>>, stop: Arc<AtomicBool>) -> io::Result<()> {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = lock(&rtsp).request("POST", "/feedback", &[], &Body::None);
+                if lock(&rtsp).request("POST", "/feedback", &[], &Body::None).is_err() {
+                    gone.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
         })
         .map(drop)
@@ -393,13 +463,21 @@ fn setup_stream(
     }
 }
 
-/// Connects to the receiver's event port and reads it to its end, in the background.
-fn events(ip: IpAddr, port: u16) {
+/// Connects to the receiver's event port and reads it to its end, in the background. The
+/// receiver reads its end the same way: the connection is left in `slot`, for the session
+/// to shut down when it ends.
+fn follow_events(addr: SocketAddr, slot: Arc<Mutex<Option<TcpStream>>>, stop: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new().name("events".into()).spawn(move || {
-        if let Ok(mut s) = TcpStream::connect((ip, port)) {
-            let mut buf = [0u8; 1024];
-            while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+        let Ok(mut s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else { return };
+        if let Ok(clone) = s.try_clone() {
+            *lock(&slot) = Some(clone);
         }
+        // The session may have ended while this connected, before the slot was filled.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut buf = [0u8; 1024];
+        while s.read(&mut buf).is_ok_and(|n| n > 0) {}
     });
 }
 
@@ -419,6 +497,8 @@ struct Stream {
     /// from start + frames / rate
     start: Option<Duration>,
     follow_ns: f64,
+    /// The timeline moved: the next packet says so with a sync packet of its own
+    resync: bool,
     /// Frames between sending and hearing
     latency: u32,
 }
@@ -432,6 +512,15 @@ impl Stream {
         due.saturating_sub(self.sent)
     }
 
+    /// Starts the timeline anew: the next packet is sent on time again, and the receiver is
+    /// told at once where the timeline now stands.
+    fn rebase(&mut self) {
+        let played = Duration::from_nanos(self.sent * 1_000_000_000 / u64::from(RATE));
+        self.start = Some(ntp::now().saturating_sub(played));
+        self.follow_ns = 0.0;
+        self.resync = true;
+    }
+
     /// Sends one packet (a sync packet first, every second).
     fn send(&mut self, samples: &[i16]) -> io::Result<()> {
         let now = ntp::now();
@@ -441,7 +530,7 @@ impl Stream {
         #[expect(clippy::cast_precision_loss, reason = "drifts are far below 2⁵² ns")]
         let drift = now.as_nanos() as f64 - ideal.as_nanos() as f64;
         self.follow_ns += ((drift - self.follow_ns) * FOLLOW).clamp(-MAX_SLEW_NS, MAX_SLEW_NS);
-        if self.sent % SYNC_EVERY < alac::FRAMES as u64 {
+        if std::mem::take(&mut self.resync) || self.sent % SYNC_EVERY < alac::FRAMES as u64 {
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,

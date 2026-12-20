@@ -296,8 +296,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// The socket's; `UnexpectedEof` when the receiver closes before answering;
-    /// `InvalidData` as for [`Connection::read_request`].
+    /// The socket's; `TimedOut` when the stream has a read timeout and the receiver lets it
+    /// pass (the connection is then out of step: give it up); `UnexpectedEof` when the
+    /// receiver closes before answering; `InvalidData` as for [`Connection::read_request`].
     pub fn request(
         &mut self,
         method: &str,
@@ -326,9 +327,22 @@ impl Client {
         }
         let _ = write!(head, "Content-Length: {}\r\n\r\n", bytes.len());
         self.wire.write(head, bytes)?;
-        let m = self.wire.read()?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        let m = self
+            .wire
+            .read()
+            .map_err(no_answer)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
         let status = m.first[1].parse().map_err(|_| invalid("bad status line"))?;
         Ok(Reply { status, headers: m.headers, body: m.body })
+    }
+}
+
+/// A read timeout, under the one name and with words a user can read.
+fn no_answer(e: io::Error) -> io::Error {
+    if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) {
+        io::Error::new(io::ErrorKind::TimedOut, "no answer from the receiver")
+    } else {
+        e
     }
 }
 
@@ -336,6 +350,16 @@ impl Client {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_silent_receiver_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let stream = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(50))).expect("timeout");
+        let _held = listener.accept().expect("accept");
+        let err = Client::new(stream, &[]).request("GET", "/info", &[], &Body::None).err().expect("no reply");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 
     /// A client and a server over a real socket, in clear then encrypted.
     #[test]
