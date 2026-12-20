@@ -48,6 +48,10 @@ up() {
 
 start() {
 	[ -r "$CONF" ] || exit 0
+	# The log is on the card: only its last boots are kept.
+	if [ -f "$LOG" ] && [ "$(wc -l <"$LOG")" -gt 400 ]; then
+		tail -n 200 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+	fi
 	echo "--- boot $(date)" >>"$LOG"
 	echo "Starting Wi-Fi: waiting for $IFACE in the background"
 	up </dev/null >/dev/null 2>&1 &

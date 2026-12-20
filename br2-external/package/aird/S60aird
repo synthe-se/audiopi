@@ -1,17 +1,37 @@
 #!/bin/sh
-# aird, the AirPlay 2 receiver, in the background; its log in /var/log/aird.log.
+# aird, the AirPlay 2 receiver, in the background and started again if it ever exits; its
+# log in /var/log/aird.log (in memory: what is older than the last megabyte goes at a start).
 
 DAEMON=/usr/bin/aird
 PIDFILE=/var/run/aird.pid
 LOG=/var/log/aird.log
+LOG_MAX=1048576
 AIRD_ARGS="--name audiopi"
 [ -r /etc/default/aird ] && . /etc/default/aird
 
+# Runs aird until told to stop (TERM), starting it again two seconds after it exits.
+supervise() {
+	child=
+	trap '[ -n "$child" ] && kill "$child" 2>/dev/null; exit 0' TERM INT
+	while :; do
+		if [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt "$LOG_MAX" ]; then
+			tail -c "$((LOG_MAX / 4))" "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+		fi
+		$DAEMON $AIRD_ARGS >>"$LOG" 2>&1 &
+		child=$!
+		wait "$child"
+		echo "aird: exited with status $?, starting again" >>"$LOG"
+		# In the background, for a TERM to be heard during the pause too.
+		sleep 2 &
+		child=$!
+		wait "$child"
+	done
+}
+
 start() {
 	printf 'Starting aird: '
-	# sh execs aird: the pid recorded is aird's.
-	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- \
-		-c "exec $DAEMON $AIRD_ARGS >>$LOG 2>&1" && echo OK || echo FAIL
+	# The pid recorded is the supervising shell's: stopping it stops aird.
+	start-stop-daemon -S -q -b -m -p "$PIDFILE" -x /bin/sh -- "$0" supervise && echo OK || echo FAIL
 }
 
 stop() {
@@ -24,5 +44,6 @@ case "$1" in
 	start) start ;;
 	stop) stop ;;
 	restart|reload) stop; start ;;
+	supervise) supervise ;;
 	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
 esac
