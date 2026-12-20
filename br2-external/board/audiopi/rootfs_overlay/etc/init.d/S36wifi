@@ -26,8 +26,9 @@ up() {
 	done
 	log "$IFACE after ${n}s of waiting"
 	ip link set $IFACE up
-	# Power saving: a lower draw for a dongle fed through the Amp2's 5 V.
-	iw dev $IFACE set power_save on 2>/dev/null
+	# No power saving: the dongle asleep holds packets back for up to 0.6 s (measured, at
+	# -47 dBm), each a hole in a stream played 0.3 s behind. Awake, pings stay under 10 ms.
+	iw dev $IFACE set power_save off 2>/dev/null
 	if ! wpa_supplicant -B -i $IFACE -c "$CONF" -P /var/run/wpa_supplicant.pid; then
 		log "wpa_supplicant failed"
 		return 1
