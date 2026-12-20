@@ -1,9 +1,11 @@
 //! A small mDNS responder (RFC 6762/6763). It publishes services and the host's address,
-//! answers the questions it owns and nothing else, and announces itself at start.
+//! answers the questions it owns and nothing else, and announces itself at start, and again
+//! when the interface's address changes (a new DHCP lease, a Wi-Fi dongle plugged back).
 
+use crate::log::info;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
@@ -19,6 +21,11 @@ const CACHE_FLUSH: u16 = 0x8000;
 const UNICAST_RESPONSE: u16 = 0x8000;
 const FLAG_RESPONSE: u16 = 0x8000;
 const FLAG_AUTHORITATIVE: u16 = 0x0400;
+/// How often the interface's address is read again.
+const ADDRESS_CHECK: Duration = Duration::from_secs(5);
+/// Every record is announced this many times, a second apart.
+const ANNOUNCES: u8 = 2;
+const SECOND: Duration = Duration::from_secs(1);
 
 /// One service: `<instance>.<service>.local` on `port`, with its TXT key=value pairs.
 pub struct Service {
@@ -52,11 +59,15 @@ struct Record {
 
 pub struct Responder {
     sock: UdpSocket,
+    /// The host's address first, then the services' records
     records: Vec<Record>,
+    iface: String,
+    ipv4: Ipv4Addr,
 }
 
 impl Responder {
-    pub fn new(host: &str, ipv4: Ipv4Addr, services: &[Service]) -> io::Result<Self> {
+    /// A responder on `iface`, whose address is `ipv4` for now.
+    pub fn new(host: &str, iface: &str, ipv4: Ipv4Addr, services: &[Service]) -> io::Result<Self> {
         let host_name = format!("{host}.local");
         let record = |name: &str, rtype, unique, ttl, rdata| Record {
             name: name.to_lowercase(),
@@ -79,22 +90,56 @@ impl Responder {
                 record(&full, TYPE_TXT, true, 4500, txt_wire(&s.txt)),
             ]);
         }
-        Ok(Self { sock: multicast_socket(ipv4)?, records })
+        let sock = multicast_socket()?;
+        join(&sock, iface)?;
+        // Reads wake up to announce and to look at the address.
+        sock.set_read_timeout(Some(SECOND))?;
+        Ok(Self { sock, records, iface: iface.to_owned(), ipv4 })
     }
 
-    /// Announces every record (twice, a second apart), then answers questions forever.
-    pub fn run(&self) -> ! {
+    /// Announces every record, then answers questions forever, announcing again whenever
+    /// the address changes.
+    pub fn run(mut self) -> ! {
         let all: Vec<usize> = (0..self.records.len()).collect();
-        for _ in 0..2 {
-            let _ = self.sock.send_to(&self.message(0, &[], &all, &[]), GROUP_ADDR);
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        let mut announces = ANNOUNCES;
+        let mut announce_at = Instant::now();
+        let mut checked = Instant::now();
         let mut buf = [0u8; 9000];
         loop {
-            let Ok((n, src)) = self.sock.recv_from(&mut buf) else { continue };
-            if let Some((reply, to)) = self.answer(&buf[..n], src) {
+            if announces > 0 && Instant::now() >= announce_at {
+                let _ = self.sock.send_to(&self.message(0, &[], &all, &[]), GROUP_ADDR);
+                announces -= 1;
+                announce_at = Instant::now() + SECOND;
+            }
+            if let Ok((n, src)) = self.sock.recv_from(&mut buf)
+                && let Some((reply, to)) = self.answer(&buf[..n], src)
+            {
                 let _ = self.sock.send_to(&reply, to);
             }
+            if checked.elapsed() >= ADDRESS_CHECK {
+                checked = Instant::now();
+                if self.follow_address() {
+                    announces = ANNOUNCES;
+                }
+            }
+        }
+    }
+
+    /// Reads the interface's address again; true if it changed (the host's record then
+    /// carries the new one). An interface that went away and came back is joined again.
+    fn follow_address(&mut self) -> bool {
+        // Already a member, most of the time: the kernel then says so, and nothing changes.
+        let _ = join(&self.sock, &self.iface);
+        match crate::identity::iface_ipv4(&self.iface) {
+            Ok(ip) if ip != self.ipv4 => {
+                info!("mdns: {} is now at {ip} (was {})", self.iface, self.ipv4);
+                self.ipv4 = ip;
+                if let Some(host) = self.records.first_mut() {
+                    host.rdata = ip.octets().to_vec();
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -126,7 +171,7 @@ impl Responder {
         if answers.is_empty() {
             return None;
         }
-        // A PTP answer brings the instance's SRV and TXT, and the host's address.
+        // A PTR answer brings the instance's SRV and TXT, and the host's address.
         let mut extra = Vec::new();
         for &i in &answers {
             if self.records[i].rtype == TYPE_PTR {
@@ -229,7 +274,8 @@ fn read_name(msg: &[u8], pos: &mut usize) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn multicast_socket(iface: Ipv4Addr) -> io::Result<UdpSocket> {
+fn multicast_socket() -> io::Result<UdpSocket> {
+    use super::setsockopt;
     use std::os::fd::FromRawFd;
 
     // std cannot set SO_REUSEPORT before bind, and the port is shared with any other
@@ -255,27 +301,40 @@ fn multicast_socket(iface: Ipv4Addr) -> io::Result<UdpSocket> {
     if unsafe { libc::bind(fd, (&raw const addr).cast(), len) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let to_in = |a: Ipv4Addr| libc::in_addr { s_addr: u32::from(a).to_be() };
-    let mreq = libc::ip_mreq { imr_multiaddr: to_in(GROUP), imr_interface: to_in(iface) };
-    setsockopt(fd, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &mreq)?;
-    setsockopt(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &to_in(iface))?;
     setsockopt(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL, &255 as &libc::c_int)?;
     Ok(sock)
 }
 
+/// Joins the mDNS group on `iface` and sends through it. By the interface's index, not its
+/// address: the membership then outlives a change of address.
 #[cfg(target_os = "linux")]
-fn setsockopt<T>(fd: libc::c_int, level: libc::c_int, opt: libc::c_int, val: &T) -> io::Result<()> {
-    let len = libc::socklen_t::try_from(size_of::<T>()).unwrap_or_default();
-    // SAFETY: `val` is a live T of `len` bytes, the type the option expects.
-    if unsafe { libc::setsockopt(fd, level, opt, std::ptr::from_ref(val).cast(), len) } < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+fn join(sock: &UdpSocket, iface: &str) -> io::Result<()> {
+    use super::setsockopt;
+    use std::os::fd::AsRawFd;
+
+    let name = std::ffi::CString::new(iface).map_err(io::Error::other)?;
+    // SAFETY: `name` is a NUL-terminated string, alive for the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(io::Error::last_os_error());
     }
+    let mreq = libc::ip_mreqn {
+        imr_multiaddr: libc::in_addr { s_addr: u32::from(GROUP).to_be() },
+        imr_address: libc::in_addr { s_addr: 0 },
+        imr_ifindex: libc::c_int::try_from(index).map_err(io::Error::other)?,
+    };
+    let fd = sock.as_raw_fd();
+    setsockopt(fd, libc::IPPROTO_IP, libc::IP_MULTICAST_IF, &mreq)?;
+    setsockopt(fd, libc::IPPROTO_IP, libc::IP_ADD_MEMBERSHIP, &mreq)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn multicast_socket(_iface: Ipv4Addr) -> io::Result<UdpSocket> {
+fn multicast_socket() -> io::Result<UdpSocket> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "the mDNS responder needs Linux"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn join(_sock: &UdpSocket, _iface: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "the mDNS responder needs Linux"))
 }
 

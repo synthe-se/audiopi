@@ -16,6 +16,9 @@ pub struct Identity {
     /// `AA:BB:CC:DD:EE:FF`
     pub device_id: String,
     pub mac: [u8; 6],
+    /// The interface senders reach us through
+    pub iface: String,
+    /// Its address at the start; the mDNS responder follows it from there
     pub ipv4: Ipv4Addr,
     pub key: SigningKey,
     /// UUID-shaped id derived from the public key (TXT `pi`, `gid`)
@@ -36,7 +39,7 @@ impl Identity {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
             .collect();
-        Ok(Self { name: name.to_owned(), host, device_id, mac, ipv4, key, pairing_id })
+        Ok(Self { name: name.to_owned(), host, device_id, mac, iface, ipv4, key, pairing_id })
     }
 
     pub fn public_key(&self) -> [u8; 32] {
@@ -94,7 +97,7 @@ fn read_mac(iface: &str) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
-fn iface_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
+pub fn iface_ipv4(iface: &str) -> io::Result<Ipv4Addr> {
     let mut list: *mut libc::ifaddrs = ptr::null_mut();
     // SAFETY: getifaddrs allocates a list into `list`; it is freed below.
     if unsafe { libc::getifaddrs(&raw mut list) } != 0 {

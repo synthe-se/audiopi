@@ -32,6 +32,8 @@ const STEP_NS: i64 = 1_000_000_000;
 struct Source {
     sync_seq: Option<u16>,
     sync_rx_ns: u64,
+    /// Woken since its last Sync: one wake-up per silence, another once it has gone quiet
+    /// again after sending some.
     woken: bool,
 }
 
@@ -77,6 +79,7 @@ impl State {
             MSG_SYNC => {
                 source.sync_seq = Some(h.seq);
                 source.sync_rx_ns = rx;
+                source.woken = false;
                 None
             }
             MSG_FOLLOW_UP => {
@@ -145,6 +148,13 @@ impl Ptp {
             std::thread::Builder::new().name("ptp".into()).spawn(move || p.listen(&sock))?;
         }
         Ok(ptp)
+    }
+
+    /// A registry that listens to nothing, for tests to `set` clocks in.
+    #[cfg(test)]
+    pub fn for_tests() -> Arc<Self> {
+        let general = UdpSocket::bind(("127.0.0.1", 0)).expect("a UDP socket");
+        Arc::new(Self { st: Mutex::default(), general, clock_id: 0 })
     }
 
     /// Records an offset measured by other means (NTP timing) for `clock_id`.

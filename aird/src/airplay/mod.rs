@@ -8,9 +8,10 @@ use crate::log::info;
 use crate::net::mdns::{self, Service};
 use crate::net::ptp::Ptp;
 use std::io;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 
 const PORT: u16 = 7000;
 
@@ -29,6 +30,11 @@ pub struct Receiver {
     pub airplay_txt: Vec<u8>,
     pub ptp: Arc<Ptp>,
     pub card: u32,
+    /// Numbers the control connections
+    pub sessions: AtomicU64,
+    /// The session that has the sound card, and its control connection: a newer one shuts
+    /// it down to take the card over.
+    pub playing: Mutex<Option<(u64, TcpStream)>>,
 }
 
 /// Publishes the receiver and serves senders, forever.
@@ -38,12 +44,19 @@ pub fn run(name: &str, iface: Option<&str>, key_path: &Path, card: u32) -> io::R
 
     let (airplay, raop) = services(&id);
     let airplay_txt = mdns::txt_wire(&airplay.txt);
-    let responder = mdns::Responder::new(&id.host, id.ipv4, &[airplay, raop])?;
+    let responder = mdns::Responder::new(&id.host, &id.iface, id.ipv4, &[airplay, raop])?;
     let listener = TcpListener::bind(("0.0.0.0", PORT))?;
     let ptp = Ptp::start(id.mac)?;
     std::thread::Builder::new().name("mdns".into()).spawn(move || responder.run())?;
 
-    let rx = Arc::new(Receiver { id, airplay_txt, ptp, card });
+    let rx = Arc::new(Receiver {
+        id,
+        airplay_txt,
+        ptp,
+        card,
+        sessions: AtomicU64::new(0),
+        playing: Mutex::new(None),
+    });
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {

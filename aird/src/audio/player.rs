@@ -9,7 +9,10 @@
 //! local time = anchor time + (ts − anchor ts) / rate − PTP offset
 //! ```
 //!
-//! Playback starts with as much silence as puts the first frame on its instant. After that
+//! Playback starts a fifth of a second before the first frame's instant, with as much silence
+//! as puts the frame on it; a clock that is not followed (yet, or any more) makes the frames
+//! wait. Realtime frames are put back in order, and a straggler whose place has been played
+//! is dropped. After that
 //! the output's real position (now + ALSA delay) is checked against where it should be, and
 //! the error trimmed one sample at a time (one dropped or doubled per packet, up to about
 //! 1000 ppm), or by starting over when it grows too large.
@@ -35,6 +38,11 @@ const TRIM_NS: i64 = 1_000_000;
 const RESYNC_NS: i64 = 50_000_000;
 /// The first frame must still be this far ahead when playback starts (ns).
 const START_MARGIN_NS: u64 = 40_000_000;
+/// Playback starts when the first frame is this close (ns): the silence before it stays
+/// short, whatever the anchor says, and a pause or a stop does not wait behind it.
+const START_LEAD_NS: u64 = 200_000_000;
+/// How often a frame waiting for its clock or its instant looks again.
+const WAIT_POLL: Duration = Duration::from_millis(20);
 /// Socket reads wake up this often to notice a stop.
 const POLL: Duration = Duration::from_millis(500);
 /// Realtime sync packets: PTP (215) and NTP (212) ones, and shairport-sync's latency
@@ -89,6 +97,7 @@ struct Inner {
     ptp: Arc<Ptp>,
     aead: ChaCha20Poly1305,
     card: u32,
+    kind: Stream,
     /// The buffered stream's connection, shut down on stop to end its reader.
     data: Mutex<Option<TcpStream>>,
 }
@@ -111,22 +120,7 @@ impl Player {
         kind: Stream,
         ntp_clock: Option<u64>,
     ) -> io::Result<(Self, Ports)> {
-        let inner = Arc::new(Inner {
-            st: Mutex::new(State {
-                frames: VecDeque::new(),
-                bytes: 0,
-                anchor: None,
-                playing: false,
-                generation: 0,
-                gain_q16: UNITY,
-                stop: false,
-            }),
-            cv: Condvar::new(),
-            ptp: Arc::clone(ptp),
-            aead: ChaCha20Poly1305::new(&Key::from(*shk)),
-            card,
-            data: Mutex::new(None),
-        });
+        let inner = Arc::new(Inner::new(ptp, card, shk, kind));
         let control = UdpSocket::bind(("0.0.0.0", 0))?;
         control.set_read_timeout(Some(POLL))?;
         let ports = Ports { data: 0, control: control.local_addr()?.port() };
@@ -239,6 +233,26 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 }
 
 impl Inner {
+    fn new(ptp: &Arc<Ptp>, card: u32, shk: &[u8; 32], kind: Stream) -> Self {
+        Self {
+            st: Mutex::new(State {
+                frames: VecDeque::new(),
+                bytes: 0,
+                anchor: None,
+                playing: false,
+                generation: 0,
+                gain_q16: UNITY,
+                stop: false,
+            }),
+            cv: Condvar::new(),
+            ptp: Arc::clone(ptp),
+            aead: ChaCha20Poly1305::new(&Key::from(*shk)),
+            card,
+            kind,
+            data: Mutex::new(None),
+        }
+    }
+
     /// Changes the state in a way that breaks continuity, and wakes the threads.
     fn update(&self, f: impl FnOnce(&mut State)) {
         let mut st = lock(&self.st);
@@ -268,12 +282,13 @@ impl Inner {
         Some(body)
     }
 
-    /// Queues a frame. With `wait` it blocks while the queue is full (and TCP makes the
-    /// sender wait in turn); without, the oldest frames make room. False once stopped.
-    fn push(&self, frame: Frame, wait_for_room: bool) -> bool {
+    /// Queues a frame. A buffered stream's waits while the queue is full (and TCP makes the
+    /// sender wait in turn). A realtime one's goes to its place in the order of timestamps
+    /// (UDP may deliver late, or twice), the oldest frames making room. False once stopped.
+    fn push(&self, frame: Frame) -> bool {
         let mut st = lock(&self.st);
         while st.bytes > AUDIO_BUFFER_SIZE as usize && !st.stop {
-            if wait_for_room {
+            if self.kind == Stream::Buffered {
                 st = wait(&self.cv, st);
             } else if let Some(f) = st.frames.pop_front() {
                 st.bytes -= f.data.len();
@@ -282,8 +297,13 @@ impl Inner {
         if st.stop {
             return false;
         }
-        st.bytes += frame.data.len();
-        st.frames.push_back(frame);
+        let size = frame.data.len();
+        if self.kind == Stream::Buffered {
+            st.frames.push_back(frame);
+            st.bytes += size;
+        } else if insert_in_order(&mut st.frames, frame) {
+            st.bytes += size;
+        }
         drop(st);
         self.cv.notify_all();
         true
@@ -331,7 +351,7 @@ impl Inner {
             if std::mem::take(&mut first) {
                 debug!("first audio packet: seq {seq}, ts {ts}, ssrc {ssrc:08x}");
             }
-            if !self.push(Frame { seq, ts, ssrc, data: data.to_vec() }, true) {
+            if !self.push(Frame { seq, ts, ssrc, data: data.to_vec() }) {
                 return Ok(());
             }
         }
@@ -350,7 +370,7 @@ impl Inner {
                 continue;
             };
             let frame = Frame { seq, ts, ssrc: decoder::SSRC_ALAC_44100_S16, data: data.to_vec() };
-            if !self.push(frame, false) {
+            if !self.push(frame) {
                 return;
             }
         }
@@ -414,6 +434,23 @@ impl Inner {
     }
 }
 
+/// Puts `frame` where its timestamp belongs, looking from the newest; false (and nothing
+/// queued) if that timestamp is already there.
+fn insert_in_order(frames: &mut VecDeque<Frame>, frame: Frame) -> bool {
+    let mut at = frames.len();
+    while at > 0 {
+        #[expect(clippy::cast_possible_wrap, reason = "RTP distances are signed 32-bit")]
+        let ahead = frame.ts.wrapping_sub(frames[at - 1].ts) as i32;
+        match ahead {
+            0 => return false,
+            1.. => break,
+            _ => at -= 1,
+        }
+    }
+    frames.insert(at, frame);
+    true
+}
+
 /// `ns` moved by a (wrapping, signed) number of frames at `rate`.
 fn shift(ns: u64, frames: u32, rate: u32) -> u64 {
     #[expect(clippy::cast_possible_wrap, reason = "RTP distances are signed 32-bit")]
@@ -437,7 +474,8 @@ struct Output<'a> {
 /// What the output takes from the queue for one frame.
 struct Work {
     frame: Frame,
-    anchor: Anchor,
+    /// When the frame is to be heard, on our clock
+    play_at: u64,
     gain_q16: i32,
     generation: u64,
 }
@@ -461,7 +499,8 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Waits for a frame to play; on a new generation, first drops what is too late.
+    /// Waits for a frame to play. On a new generation, what is too late is dropped first, and
+    /// what is still far ahead is waited for.
     fn next(&mut self) -> Option<Work> {
         let inner = self.inner;
         let mut st = lock(&inner.st);
@@ -478,32 +517,41 @@ impl<'a> Output<'a> {
             }
             // Nothing queued is not a pause: with a short latency the sound card's buffer
             // holds everything sent so far, and the next packet is on its way.
-            if st.frames.is_empty() {
+            let Some((ts, ssrc)) = st.frames.front().map(|f| (f.ts, f.ssrc)) else {
                 st = wait(&inner.cv, st);
                 continue;
-            }
+            };
             let anchor = st.anchor?;
+            let rate = decoder::format(ssrc).map_or(44_100, |f| f.0);
+            let Some(play_at) = inner.local_time(&anchor, ts, rate) else {
+                // The sender's clock is not followed, not yet or no longer: the frames wait
+                // for it (dropping them would empty a buffered stream's queue in an instant).
+                st = wait_timeout(&inner.cv, st, WAIT_POLL);
+                continue;
+            };
             if self.playing != Some(st.generation) {
-                let rate = st.frames.front().and_then(|f| decoder::format(f.ssrc)).map_or(44_100, |f| f.0);
-                let Some(first) = st.frames.front().map(|f| f.ts) else { continue };
-                if inner.local_time(&anchor, first, rate).is_none() {
-                    // The sender's clock is not followed yet.
-                    st = wait_timeout(&inner.cv, st, Duration::from_millis(20));
+                if self.playing.take().is_some() {
+                    self.silence(); // what was playing is over, whenever the rest starts
+                }
+                let now = now_ns();
+                if play_at < now + START_MARGIN_NS {
+                    if let Some(late) = st.frames.pop_front() {
+                        st.bytes -= late.data.len();
+                        inner.cv.notify_all();
+                    }
                     continue;
                 }
-                let deadline = now_ns() + START_MARGIN_NS;
-                while let Some(f) = st.frames.front() {
-                    if inner.local_time(&anchor, f.ts, rate).is_some_and(|t| t >= deadline) {
-                        break;
-                    }
-                    st.bytes -= f.data.len();
-                    st.frames.pop_front();
+                let early = play_at - now;
+                if early > START_LEAD_NS {
+                    let nap = Duration::from_nanos(early - START_LEAD_NS).min(WAIT_POLL * 5);
+                    st = wait_timeout(&inner.cv, st, nap);
+                    continue;
                 }
             }
             let Some(frame) = st.frames.pop_front() else { continue };
             st.bytes -= frame.data.len();
             inner.cv.notify_all();
-            return Some(Work { frame, anchor, gain_q16: st.gain_q16, generation: st.generation });
+            return Some(Work { frame, play_at, gain_q16: st.gain_q16, generation: st.generation });
         }
     }
 
@@ -526,7 +574,7 @@ impl<'a> Output<'a> {
     fn play(&mut self, work: Work) {
         use super::alsa::Pcm;
 
-        let Work { frame, anchor, gain_q16, generation } = work;
+        let Work { frame, play_at, gain_q16, generation } = work;
         let Some((rate, spf)) = decoder::format(frame.ssrc) else { return };
         if self.pcm.as_ref().is_none_or(|p| p.rate != rate) {
             match Pcm::open(self.inner.card, rate, 2, 1) {
@@ -543,7 +591,6 @@ impl<'a> Output<'a> {
             self.decoder = Decoder::new(frame.ssrc);
             debug!("decoding {:08x}", frame.ssrc);
         }
-        let Some(play_at) = self.inner.local_time(&anchor, frame.ts, rate) else { return };
         let Some(pcm) = &mut self.pcm else { return };
 
         self.buf.clear();
@@ -552,7 +599,8 @@ impl<'a> Output<'a> {
             // Silence up to the frame's instant.
             let _ = pcm.flush();
             let lead_ns = play_at.saturating_sub(now_ns());
-            let lead = lead_ns * u64::from(rate) / 1_000_000_000;
+            // `next` starts within START_LEAD_NS of the instant: a second is beyond any lead.
+            let lead = (lead_ns * u64::from(rate) / 1_000_000_000).min(u64::from(rate));
             self.buf.resize(usize::try_from(lead * 2).unwrap_or(0), 0);
             self.playing = Some(generation);
             info!("playing in {} ms", lead_ns / 1_000_000);
@@ -560,18 +608,22 @@ impl<'a> Output<'a> {
             // A gap in the stream: silence for what is missing.
             #[expect(clippy::cast_possible_wrap, reason = "RTP distances are signed 32-bit")]
             let gap = frame.ts.wrapping_sub(self.next_ts) as i32;
-            if let Ok(gap) = usize::try_from(gap)
-                && gap < rate as usize
-            {
-                self.buf.resize(gap * 2, 0);
+            if let Ok(gap) = usize::try_from(gap) {
+                if gap < rate as usize {
+                    self.buf.resize(gap * 2, 0);
+                }
+            } else if self.inner.kind == Stream::Realtime && gap.unsigned_abs() < rate {
+                return; // a straggler: its place has been played, as silence if it was missing
             }
         }
-        self.next_ts = frame.ts.wrapping_add(spf);
 
         let start = self.buf.len();
         if !self.decoder.as_mut().is_some_and(|d| d.decode(&frame.data, &mut self.buf)) {
             self.buf.resize(start + spf as usize * 2, 0);
         }
+        // What the frame held, not what its format promises: the next one follows that.
+        let frames = u32::try_from((self.buf.len() - start) / 2).unwrap_or(spf);
+        self.next_ts = frame.ts.wrapping_add(frames);
         if gain_q16 < UNITY {
             for s in &mut self.buf[start..] {
                 // |s × gain| ≤ |s|: the shifted product fits an i16.
@@ -627,6 +679,73 @@ mod tests {
         assert_eq!(gain_db(-29.0), Some(-57.0));
         assert_eq!(gain_db(-30.0), None);
         assert_eq!(gain_db(-144.0), None);
+    }
+
+    #[test]
+    fn realtime_frames_queue_in_order_once() {
+        let frame = |ts: u32| Frame { seq: 0, ts, ssrc: 0, data: Vec::new() };
+        let mut q = VecDeque::new();
+        // Across the timestamp's wrap, late arrivals and a duplicate included.
+        let base = u32::MAX - 352;
+        let arrivals = [(0u32, true), (2, true), (1, true), (2, false), (4, true), (3, true), (0, false)];
+        for (step, new) in arrivals {
+            assert_eq!(insert_in_order(&mut q, frame(base.wrapping_add(step * 352))), new, "step {step}");
+        }
+        let order: Vec<u32> = q.iter().map(|f| f.ts.wrapping_sub(base) / 352).collect();
+        assert_eq!(order, [0, 1, 2, 3, 4]);
+    }
+
+    const CLOCK: u64 = 7;
+    /// A tenth of a second of frames at 44.1 kHz.
+    const TENTH: u32 = 4410;
+
+    /// A realtime stream holding `frames` frames a tenth of a second apart, frame `anchored`
+    /// to be heard at `at` on clock `CLOCK` (which is ours, once it is followed).
+    fn stream(frames: u32, anchored: u32, at: u64) -> Arc<Inner> {
+        let inner = Arc::new(Inner::new(&Ptp::for_tests(), 0, &[0; 32], Stream::Realtime));
+        for i in 0..frames {
+            let frame = Frame { seq: i, ts: i * TENTH, ssrc: decoder::SSRC_ALAC_44100_S16, data: vec![0; 4] };
+            assert!(inner.push(frame));
+        }
+        inner.update(|st| {
+            st.playing = true;
+            st.anchor = Some(Anchor { rtp: anchored * TENTH, net_ns: at, clock_id: CLOCK });
+        });
+        inner
+    }
+
+    #[test]
+    fn playback_starts_shortly_before_the_first_frame() {
+        let first_at = now_ns() + 2 * START_LEAD_NS;
+        let inner = stream(3, 0, first_at);
+        inner.ptp.set(CLOCK, 0);
+        let work = Output::new(&inner).next().expect("a frame");
+        let lead = first_at.saturating_sub(now_ns());
+        assert_eq!((work.frame.ts, work.play_at), (0, first_at));
+        assert!(lead <= START_LEAD_NS && lead > START_LEAD_NS / 4, "started {lead} ns before the frame");
+    }
+
+    #[test]
+    fn frames_already_late_are_dropped_at_the_start() {
+        // The eleventh is due now, the ten before it were: the twelfth is the first in time.
+        let inner = stream(20, 10, now_ns());
+        inner.ptp.set(CLOCK, 0);
+        let work = Output::new(&inner).next().expect("a frame");
+        assert_eq!(work.frame.ts / TENTH, 11);
+        assert_eq!(lock(&inner.st).frames.len(), 8);
+    }
+
+    #[test]
+    fn frames_wait_for_their_clock() {
+        let inner = stream(30, 0, now_ns() + START_LEAD_NS / 2);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output = Arc::clone(&inner);
+        std::thread::spawn(move || tx.send(Output::new(&output).next().map(|w| w.frame.ts)));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "no clock, no frame");
+        assert_eq!(lock(&inner.st).frames.len(), 30, "and none dropped");
+        inner.ptp.set(CLOCK, 0);
+        let ts = rx.recv_timeout(Duration::from_secs(2)).expect("a frame once the clock is followed");
+        assert!(ts.is_some_and(|ts| ts > 0), "the frames that waited too long are passed over");
     }
 
     #[test]
