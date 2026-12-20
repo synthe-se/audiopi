@@ -48,13 +48,13 @@ One static binary (~900 KB, no C library linked in) in `aird/`:
 
 | Module | Does |
 |--------|------|
-| `net::mdns` | mDNS responder: `_airplay._tcp`, `_raop._tcp`, `<name>.local` |
-| `airplay::session` | the RTSP requests of a session: pairing, fp-setup, SETUP, RECORD, volume, teardown |
+| `net::mdns` | mDNS responder: `_airplay._tcp`, `_raop._tcp`, `<name>.local`, following the interface's address |
+| `airplay::session` | the RTSP requests of a session: pairing, fp-setup, SETUP, RECORD, volume, teardown; the newest stream takes the sound card |
 | `airplay::fairplay` | the constant fp-setup replies (as shairport-sync) |
 | `net::ptp` | PTP follower (ports 319/320) for Apple senders' clocks, as nqptp |
 | `net::ntp` | NTP timing for senders without PTP (airsend, older senders) |
 | `audio::decoder` | AAC-LC and ALAC (symphonia) |
-| `audio::player` | buffered (type 103, TCP) and realtime (type 96, UDP) streams, played on the sender's clock with per-sample drift trimming |
+| `audio::player` | buffered (type 103, TCP) and realtime (type 96, UDP, put back in order) streams, played on the sender's clock with per-sample drift trimming |
 | `audio::alsa` | ALSA playback straight on the kernel's ioctls, no libasound |
 
 The protocol itself is `crates/airplay`, shared with the sender: binary plists, TLV8,
@@ -66,6 +66,10 @@ aird [run] [--name NAME] [--iface IFACE] [--key PATH] [--card N] [-v]
 aird tone [HZ] [SECONDS]          # a sine through the DAC
 ```
 
+A sender that starts a stream takes the speaker from the one playing; one that leaves the
+network without a word is found out by TCP keep-alive (about 25 s) and its session ended.
+The init script starts aird again if it ever exits.
+
 Volume: the DAC's `Digital` control sets the ceiling (85 %, −15.5 dB, restored at boot by
 `S30audio`); the sender's volume (−30…0 dB) applies on top, 1:1 down to −15 dB and three
 times steeper below, so that its lowest steps are really quiet; −30 is silence.
@@ -74,8 +78,9 @@ times steeper below, so that its lowest steps are really quiet; −30 is silence
 
 The sender, as a library (Onde's engine) and a CLI: transient pairing, NTP timing (it
 answers the receiver's clock requests), realtime ALAC with sync packets, silence while the
-source is quiet, and a slew-limited timeline that receivers never see jump. It plays to
-aird and to Apple's receivers (a Mac with AirPlay Receiver on).
+source is quiet, and a slew-limited timeline that receivers never see jump. A receiver that
+stops answering (10 s) ends the session with an error: the audio's UDP would not notice. It
+plays to aird and to Apple's receivers (a Mac with AirPlay Receiver on).
 
 ```bash
 airsend HOST[:PORT] [--file FILE.wav | --tone HZ] [--seconds N] [--volume DB] [--latency MS] [--name NAME] [-v]
