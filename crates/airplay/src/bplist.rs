@@ -1,5 +1,7 @@
 //! Apple binary property lists (`bplist00`), what AirPlay's RTSP bodies are made of.
 
+use std::cell::Cell;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Bool(bool),
@@ -94,7 +96,7 @@ macro_rules! dict {
     };
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Error(&'static str);
 
 impl std::fmt::Display for Error {
@@ -105,6 +107,9 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 const MAX_DEPTH: usize = 64;
+/// Objects read from one document, shared ones counted each time they are reached: two
+/// references to one array at every level would otherwise double the work at every level.
+const MAX_OBJECTS: usize = 65_536;
 
 fn be(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |acc, &b| (acc << 8) | u64::from(b))
@@ -119,7 +124,8 @@ fn usize_of(v: u64) -> Result<usize, Error> {
 /// # Errors
 ///
 /// When `data` is not a well-formed binary plist: bad header or trailer, references or
-/// lengths out of range, unknown object types, nesting deeper than 64.
+/// lengths out of range, unknown object types, nesting deeper than 64, more than 65 536
+/// objects.
 pub fn parse(data: &[u8]) -> Result<Value, Error> {
     let (magic, rest) = data.split_at_checked(8).ok_or(Error("too short"))?;
     if magic != b"bplist00" || rest.len() < 32 {
@@ -138,13 +144,15 @@ pub fn parse(data: &[u8]) -> Result<Value, Error> {
         .and_then(|n| data.get(table..table.checked_add(n)?))
         .ok_or(Error("offset table out of range"))?;
     let offsets = table_bytes.chunks_exact(offset_size).map(|c| usize_of(be(c))).collect::<Result<_, _>>()?;
-    Reader { data, offsets, ref_size }.object(top, 0)
+    Reader { data, offsets, ref_size, read: Cell::new(0) }.object(top, 0)
 }
 
 struct Reader<'a> {
     data: &'a [u8],
     offsets: Vec<usize>,
     ref_size: usize,
+    /// Objects read so far
+    read: Cell<usize>,
 }
 
 impl Reader<'_> {
@@ -178,6 +186,10 @@ impl Reader<'_> {
     fn object(&self, idx: usize, depth: usize) -> Result<Value, Error> {
         if depth > MAX_DEPTH {
             return Err(Error("nested too deep"));
+        }
+        self.read.set(self.read.get() + 1);
+        if self.read.get() > MAX_OBJECTS {
+            return Err(Error("too many objects"));
         }
         let at = *self.offsets.get(idx).ok_or(Error("bad object reference"))?;
         let marker = self.byte(at)?;
@@ -398,6 +410,26 @@ mod tests {
     fn many_objects_use_wider_references() {
         let v = Value::Array((0..300u32).map(Value::from).collect());
         assert_eq!(parse(&write(&v)).expect("round trip"), v);
+    }
+
+    /// Twenty arrays, each holding the next one twice: a million objects from 80 bytes.
+    #[test]
+    fn shared_references_do_not_multiply() {
+        let mut b = b"bplist00".to_vec();
+        let mut offsets = Vec::new();
+        for next in 1..=20u8 {
+            offsets.push(u8::try_from(b.len()).unwrap_or(0));
+            b.extend_from_slice(&[0xA2, next, next]);
+        }
+        offsets.push(u8::try_from(b.len()).unwrap_or(0));
+        b.push(0x09);
+        let table = b.len() as u64;
+        b.extend_from_slice(&offsets);
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 1]); // offsets and references of one byte
+        for word in [21, 0, table] {
+            b.extend_from_slice(&word.to_be_bytes());
+        }
+        assert_eq!(parse(&b), Err(Error("too many objects")));
     }
 
     #[test]
