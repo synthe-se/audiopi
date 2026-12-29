@@ -40,14 +40,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        // A crash or a kill while streaming left the phone muted: give its volume back.
-        if (Streaming.status.value !is Status.Playing) LocalOutput.restore(this)
         Streaming.load(this)
+        if (SystemOutput.available(this)) {
+            // Nothing is captured here: the note about sharing the screen has nothing to say.
+            Streaming.setOnboarded(this)
+            SystemOutput.resume(this)
+        } else if (Streaming.status.value !is Status.Playing) {
+            // A crash or a kill while streaming left the phone muted: give its volume back.
+            LocalOutput.restore(this)
+        }
         discovery = Discovery(this)
         setContent {
             OndeTheme {
                 val receivers by discovery.receivers.collectAsState()
-                OndeScreen(receivers = receivers, onPlay = ::play, onStop = { CaptureService.stop(this) })
+                OndeScreen(receivers = receivers, onPlay = ::play, onStop = ::stop)
             }
         }
     }
@@ -71,7 +77,16 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private fun stop() {
+        if (SystemOutput.available(this)) SystemOutput.stop(this) else CaptureService.stop(this)
+    }
+
     private fun play(receiver: Receiver) {
+        // The speaker is an output of this device: Android sends it the sound, nothing to capture nor to consent to.
+        if (SystemOutput.available(this)) {
+            SystemOutput.play(this, receiver)
+            return
+        }
         // Already capturing: move the stream, no new consent, nothing interrupted.
         if (Streaming.status.value.let { it is Status.Playing || it is Status.Connecting }) {
             CaptureService.switchTo(this, receiver)

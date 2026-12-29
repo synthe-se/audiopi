@@ -82,6 +82,18 @@ object Streaming {
     @Volatile
     internal var onVolume: ((Int) -> Unit)? = null
 
+    /**
+     * Where the speaker is an output of the device ([SystemOutput]), its volume is Android's own: a step asked here is
+     * asked of Android, which tells the speaker and tells [shown] in return.
+     */
+    @Volatile
+    internal var system: ((Int) -> Unit)? = null
+
+    /** The volume as Android has it, for the slider. */
+    internal fun shown(step: Int) {
+        _volume.value = step.coerceIn(0, STEPS)
+    }
+
     internal fun set(status: Status) {
         _status.value = status
     }
@@ -89,6 +101,10 @@ object Streaming {
     fun setVolume(step: Int) {
         val v = step.coerceIn(0, STEPS)
         if (v == _volume.value) return
+        system?.let {
+            it(v)
+            return
+        }
         _volume.value = v
         onVolume?.invoke(v)
         // A network round trip, off the caller's thread; a slide asks faster than the network

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/airplay", "crates/airsend-ffi", "aird", "airsend"]
+members = ["crates/airplay", "crates/airsend-ffi", "aird", "airsend", "airsink"]
 
 [workspace.package]
 version = "0.1.0"

@@ -12,6 +12,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Where the device's sound service has an AirPlay output and its system lets Onde route the sound (SystemOutput):
+         granted by such a system alone, asked for in vain elsewhere. The second is Onde's own, and what such a system
+         ties the right to choose the speaker to -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_ROUTING"
+        tools:ignore="ProtectedPermissions" />
+    <permission android:name="se.synthe.onde.permission.SYSTEM_OUTPUT" android:protectionLevel="signature" />
+    <uses-permission android:name="se.synthe.onde.permission.SYSTEM_OUTPUT" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <!-- Optional, granted over adb only: on Android TV, turns HDMI-CEC volume control off
          while streaming so that the remote's volume keys drive the speaker -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
@@ -42,6 +50,12 @@
             android:name=".CaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- Keeps the speaker's volume in hand while it is the device's output -->
+        <service
+            android:name=".OutputService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
 
         <!-- Gives the device its sound back after an update cut a stream short -->
         <receiver android:name=".Updated" android:exported="false">

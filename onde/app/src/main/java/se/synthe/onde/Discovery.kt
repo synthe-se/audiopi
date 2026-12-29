@@ -76,7 +76,8 @@ class Discovery(context: Context) {
         resolver.execute {
             val done = java.util.concurrent.CountDownLatch(1)
             val found = { resolved: NsdServiceInfo ->
-                ipv4(resolved)?.let { host ->
+                // A receiver on this very device is not a speaker to send its own sound to.
+                ipv4(resolved)?.takeIf { it !in ownAddresses() }?.let { host ->
                     val model = resolved.attributes["model"]?.let { String(it, Charsets.UTF_8) }
                     val r = Receiver(resolved.serviceName, host, resolved.port, model)
                     _receivers.update { list -> (list.filterNot { it.name == r.name } + r).sortedBy { it.name } }
@@ -102,6 +103,15 @@ class Discovery(context: Context) {
                 done.await(5, java.util.concurrent.TimeUnit.SECONDS)
             }
         }
+    }
+
+    private fun ownAddresses(): Set<String> = try {
+        java.net.NetworkInterface.getNetworkInterfaces().asSequence()
+            .flatMap { it.inetAddresses.asSequence() }
+            .mapNotNull { it.hostAddress }
+            .toSet()
+    } catch (_: java.net.SocketException) {
+        emptySet()
     }
 
     private fun ipv4(info: NsdServiceInfo): String? =
